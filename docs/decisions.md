@@ -4,8 +4,9 @@ Each entry: decision — why.
 
 ## Contract-related (flagged, per spec instruction)
 
-None of the ten fixed contracts gained, lost or renamed a field or enum value. These are the
-interpretations we made where the spec was silent:
+No field was added, removed or renamed. The only enum changes are the authoritative schema
+update below (`knowledge` evidence type and blind-verifier basis). Interpretations where the spec
+was silent:
 
 1. **ID formats are validated** — `T\d+`, `C\d+`, `G\d+`. The spec examples use these forms.
 2. **MESSAGE `from`/`to` also accept `lead`; `to` also accepts `all`.** GAPs can route to the lead,
@@ -16,13 +17,40 @@ interpretations we made where the spec was silent:
    in `seed_chain/models.py`. Each item inside is validated against the strict contract one by one,
    so one bad item is dropped (and logged in `warnings`) rather than failing the batch.
 4. **`evidence.expression`**: omitted or `null` → `None`; `""` → `None`; a non-empty expression on a
-   non-calculation claim is a validation error. **`evidence.depends_on`**: omitted or `null` → `[]`.
+   non-calculation claim is a validation error; characters are restricted (see schema update). **`evidence.depends_on`**: omitted or `null` → `[]`.
 5. **gap_answerer reuses MESSAGE** (`type: answer`); body `UNKNOWN` means unanswerable. Python
    overwrites `from`/`to`/`type` so a model cannot impersonate another task.
 6. **Python assigns claim and gap ids** sequentially (C1, C2, …) and rewrites in-batch
    `depends_on`. Model-chosen ids are never trusted for uniqueness.
 7. **Evaluation prompts** (`unsupported_claim_judge`, `pairwise_judge`) are internal: the first
    reuses the LEAK CHECKER shape; the second returns `{"winner": "A"|"B"|"tie", "reason"}`.
+
+## Schema update (branch `prompt-schema-update`, authoritative)
+
+- Evidence types `given, source, calculation, derivation, knowledge, assumption`; basis adds
+  `knowledge`. Missing citations → `knowledge`, never `assumption`.
+- Validators added (explicitly required rules, not new fields): `kind=assumption` ⇔ evidence
+  `assumption` direction (assumption kind requires assumption evidence); calculation claims are
+  `kind=number`; expressions match `[0-9.+\-*/() ]+`; an `unknown` blind answer must be
+  answer `"unknown"` / basis `unknown` / confidence `low`.
+- **Repair before validation** (`repair_claim`, after the architecture review): small models often
+  write `"120 * 15%"` or tag a calculation as a fact. Dropping the whole claim loses correct text,
+  so Python applies a fixed set of logged corrections and the strict contract stays the final gate.
+  A removed expression only disables the numeric check; it never accepts anything by itself.
+- **List wrappers** `{"claims": [...]}` for claim_extractor, specialist_worker (+ `gaps`,
+  `messages`) and revision_worker. Extractor/specialist items are validated one by one (a bad item is
+  dropped with a warning); the revision wrapper must hold exactly one claim, whose `id`/`task_id`
+  Python restores (like MESSAGE `from`).
+- **Arithmetic** is whitelist-only: digits, `.`, `+ - * / **`, parentheses, spaces; no functions,
+  `%`, `//`, `^`, commas or exponents like `1e5`. This also removed the old `round()` DoS surface.
+- **Rendering** JSON-encodes every value once; call sites pass native values (all `dumps()` call
+  sites removed).
+- **Verification**: unknown or low-confidence blind answers are `unverifiable`; a `knowledge`-basis
+  answer confirms only at `high` confidence (same-model memory checking itself is weak evidence);
+  Python's numeric comparison overrides the comparer only when the answer is sufficient.
+- **Unverified knowledge claims** end as labelled assumptions in the final answer. This is the
+  pipeline's decision step ("downgraded to an explicitly labelled assumption"), not the extractor
+  mislabelling them; their evidence type stays `knowledge` in the trail.
 
 ## Engineering
 

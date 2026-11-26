@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from seed_chain.prompts import PROMPT_DIR, PROMPT_NAMES, load_prompt, wrap_data
@@ -17,9 +19,10 @@ def test_each_test_case_renders_every_variable(name):
     assert len(p.test_cases) == 2
     assert p.test_cases[0]["field"] != p.test_cases[1]["field"]
     for case in p.test_cases:
-        inputs = {k: str(v) for k, v in case["inputs"].items()}
-        assert p.variables <= inputs.keys()
-        out = p.render(inputs)
+        assert "inputs_json" in case  # schema rule: cases carry JSON-encoded inputs
+        assert case["inputs"] == json.loads(case["inputs_json"])
+        assert case["inputs"].keys() == p.variables
+        out = p.render(case["inputs"])
         assert all("{{" + v + "}}" not in out for v in p.variables)
 
 

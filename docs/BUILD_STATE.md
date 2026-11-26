@@ -31,6 +31,18 @@ arithmetic → search → pipeline → store → server (JobService + MCP) → e
 | Tests | 165 passed (`pytest -q`), ruff check/format clean |
 | Real-model runs | **NOT done**: needs an API key (none in environment) |
 
+## Prompt schema update (branch `prompt-schema-update`, 2026-11-26)
+
+- Authoritative schema changes:
+  - the `knowledge` evidence type and blind-verifier basis;
+  - kind/evidence validators;
+  - `{"claims": [...]}` wrappers for claim_extractor, specialist_worker and revision_worker;
+  - whitelist-only arithmetic;
+  - JSON-encoding of every template value.
+- All 14 prompts were updated; test cases now live in `inputs_json`.
+- Details are in docs/decisions.md ("Schema update") and docs/architecture.md.
+- Status: on the branch, pushed, **not merged**. It needs review before merging into main.
+
 ## Remaining / next steps
 
 1. Run `seed-chain-eval` against real models (equal-model and David vs Goliath) and commit the raw results JSON.

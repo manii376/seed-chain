@@ -2,24 +2,32 @@
 
 All models forbid extra fields. Optional `evidence.expression` and `evidence.depends_on` accept
 omission or null (expression -> None, depends_on -> []).
+
+Schema rules (prompt-schema-update): expressions use only digits, ".", + - * / **, parentheses
+and spaces; kind "assumption" requires evidence type "assumption"; calculation claims are kind
+"number".
 """
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from seed_chain.arithmetic import valid_expression
+
 TaskId = Field(pattern=r"^T\d+$")
 ClaimId = Field(pattern=r"^C\d+$")
+EXPRESSION = re.compile(r"[0-9.+\-*/() ]+")  # character set; full rule: valid_expression
 
 Tool = Literal["search", "calculator", "none"]
 Kind = Literal["fact", "number", "decision", "recommendation", "assumption"]
-EvidenceType = Literal["given", "source", "calculation", "derivation", "assumption"]
+EvidenceType = Literal["given", "source", "calculation", "derivation", "knowledge", "assumption"]
 Route = Literal["peer", "tool", "lead"]
 MessageType = Literal["ask", "answer", "decision", "conflict"]
 AnswerType = Literal["number", "yes_no", "short_text"]
-Basis = Literal["given", "source", "calculation", "reasoning", "unknown"]
+Basis = Literal["given", "source", "calculation", "knowledge", "reasoning", "unknown"]
 Confidence = Literal["high", "medium", "low"]
 Verdict = Literal["agree", "disagree", "unverifiable"]
 
@@ -73,6 +81,10 @@ class Evidence(Contract):
             raise ValueError("expression is only allowed for calculation evidence")
         if self.expression == "":
             self.expression = None
+        if self.expression is not None and not valid_expression(self.expression):
+            raise ValueError(
+                "expression may contain only digits, '.', + - * / **, parentheses and spaces"
+            )
         return self
 
 
@@ -82,6 +94,14 @@ class Claim(Contract):
     text: str = Field(min_length=1, max_length=2000)
     kind: Kind
     evidence: Evidence
+
+    @model_validator(mode="after")
+    def _kind_matches_evidence(self) -> Claim:
+        if self.kind == "assumption" and self.evidence.type != "assumption":
+            raise ValueError("kind 'assumption' requires evidence type 'assumption'")
+        if self.evidence.type == "calculation" and self.kind != "number":
+            raise ValueError("a calculation claim is a numerical statement: kind must be 'number'")
+        return self
 
 
 class Gap(Contract):
@@ -110,6 +130,17 @@ class BlindVerification(Contract):
     answer: str
     basis: Basis
     confidence: Confidence
+
+    @model_validator(mode="after")
+    def _unknown_is_consistent(self) -> BlindVerification:
+        unknown = self.answer.strip().lower() == "unknown"
+        if (unknown or self.basis == "unknown") and not (
+            unknown and self.basis == "unknown" and self.confidence == "low"
+        ):
+            raise ValueError(
+                'an unknown answer must be answer "unknown", basis unknown, confidence low'
+            )
+        return self
 
 
 class Comparison(Contract):

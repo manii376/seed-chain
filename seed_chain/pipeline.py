@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import time
@@ -28,7 +27,7 @@ from seed_chain.contracts import (
     Task,
     VerificationQuestion,
 )
-from seed_chain.models import ClaimList, ClaimRecord, SpecialistOutput, TeamState
+from seed_chain.models import ClaimList, ClaimRecord, RevisionOutput, SpecialistOutput, TeamState
 from seed_chain.prompts import wrap_data
 from seed_chain.provider import BudgetExceeded, ProviderError, Runner
 from seed_chain.search import NullSearch, SearchTool, format_results
@@ -48,10 +47,6 @@ ABLATIONS = {
 
 class InputError(ValueError):
     pass
-
-
-def dumps(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False)
 
 
 def normalise(text: str) -> str:
@@ -101,6 +96,38 @@ def single_task_plan(prompt: str, tools: list[str]) -> Plan:
     )
 
 
+# ---------------------------------------------------------------- claim repair
+
+
+def repair_claim(item: Any) -> tuple[Any, list[str]]:
+    """Fix common small-model slips that would otherwise drop a whole (possibly correct) claim.
+    Every change is reported in the claim's events and the job warnings, never silent; the strict
+    CLAIM contract remains the final gate."""
+    if not isinstance(item, dict) or not isinstance(item.get("evidence"), dict):
+        return item, []
+    item = {**item, "evidence": {**item["evidence"]}}
+    ev = item["evidence"]
+    notes: list[str] = []
+    expr = ev.get("expression")
+    if expr not in (None, "") and ev.get("type") != "calculation":
+        ev["expression"] = None
+        notes.append("expression removed from non-calculation evidence")
+    elif isinstance(expr, str) and expr.strip() and not arithmetic.valid_expression(expr):
+        ev["expression"] = None
+        notes.append(f"invalid expression {expr[:60]!r} removed; numeric check skipped")
+    if item.get("kind") == "assumption" and ev.get("type") != "assumption":
+        ev["type"], ev["expression"] = "assumption", None
+        notes.append("kind assumption: evidence type set to assumption")
+    if ev.get("type") == "calculation" and item.get("kind") in (
+        "fact",
+        "decision",
+        "recommendation",
+    ):
+        item["kind"] = "number"
+        notes.append("calculation claim: kind set to number")
+    return item, notes
+
+
 # ---------------------------------------------------------------- blind verification
 
 
@@ -117,52 +144,108 @@ def build_blind_verifier_vars(
     }
 
 
-def assert_blind(variables: dict[str, str], claim: Claim, prompt: str) -> None:
-    """Second layer: the claim sentence must not appear in verifier inputs (unless the user prompt
-    itself contains it, in which case it is given information, not a leak)."""
+class BlindInputLeak(AssertionError):
+    """Raised when blind-verifier inputs would expose the claim or the baseline draft."""
+
+
+BLIND_KEYS = frozenset({"prompt", "question", "answer_type", "claim_id", "tool_results"})
+
+
+def assert_blind(variables: dict[str, Any], claim: Claim, prompt: str, baseline: str = "") -> None:
+    """Second layer after the claim-free builder signature. The verifier may receive only the user
+    prompt, the neutral question, the answer type, an opaque id and independent tool results. It
+    must never receive the claim text, the baseline draft, or another agent's conclusion."""
+    if set(variables) != BLIND_KEYS:
+        raise BlindInputLeak(f"blind verifier inputs must be exactly {sorted(BLIND_KEYS)}")
     needle = normalise(claim.text)
-    if needle and needle in normalise(prompt):
-        return
+    given = needle and needle in normalise(prompt)  # stated by the user: given info, not a leak
+    draft = normalise(baseline)
     for key, value in variables.items():
-        if key in ("question", "answer_type", "claim_id") and needle and needle in normalise(value):
-            raise AssertionError(f"blind verifier input {key!r} contains claim {claim.id}")
+        if key == "prompt":
+            continue
+        text = normalise(str(value))
+        if needle and not given and key != "tool_results" and needle in text:
+            raise BlindInputLeak(f"blind verifier input {key!r} contains claim {claim.id}")
+        if len(draft) > 40 and draft not in normalise(prompt) and draft in text:
+            raise BlindInputLeak(f"blind verifier input {key!r} contains the baseline draft")
+
+
+_STOP = frozenset(
+    "a an the of is are was were be been being to in on at for and or by with as that this these "
+    "those it its from has have had does do did what which who whom whose when where why how than "
+    "then there their they not no yes".split()
+)
+
+
+def _tokens(text: str) -> set[str]:
+    """Lower-case word tokens, crude plural folding, stopwords removed."""
+    out = set()
+    for w in re.findall(r"[a-z]+", text.lower()):
+        if w in _STOP:
+            continue
+        out.add(w[:-1] if len(w) > 3 and w.endswith("s") else w)
+    return out
+
+
+def _same_number(a: float, b: float) -> bool:
+    a, b = abs(a), abs(b)
+    return any(abs(x - b) <= 1e-9 * max(1.0, abs(b)) for x in (a, a / 100, a * 100))
 
 
 def question_leaks(q: VerificationQuestion, claim: Claim, prompt: str) -> bool:
-    nq = normalise(q.question)
-    if normalise(claim.text) in nq:
+    """Lexical leak detector (limitations: paraphrases, synonyms and spelled-out numbers pass).
+
+    Leak if the question (1) contains the claim sentence, (2) contains a number from the claim that
+    is not an input (prompt or expression), including dates and percent/decimal equivalents, or
+    (3) contains every word the claim adds beyond the user prompt (a restating or leading question,
+    e.g. "Is Paris the capital of France?"), so nothing would be left for the verifier to supply.
+    """
+    if normalise(claim.text) in normalise(q.question):
         return True
-    words = {w.strip(".") for w in normalise(claim.text).split() if len(w.strip(".")) > 3}
-    q_words = {w.strip(".") for w in nq.split()}
-    if q.answer_type == "yes_no" and len(words) >= 3 and words <= q_words:
-        return True  # a yes/no question that restates the whole claim just asks for confirmation
-    if claim.kind == "number" or q.answer_type == "number":
-        inputs = set(arithmetic.numbers_in(claim.evidence.expression or ""))
-        inputs |= set(arithmetic.numbers_in(prompt))
-        claimed = set(arithmetic.numbers_in(claim.text)) - inputs
-        if claimed & set(arithmetic.numbers_in(q.question)):
-            return True
-    return False
+    inputs = arithmetic.numbers_in(claim.evidence.expression or "") + arithmetic.numbers_in(prompt)
+    claimed = [
+        n
+        for n in arithmetic.numbers_in(claim.text)
+        if not any(_same_number(n, i) or _same_number(i, n) for i in inputs)  # 15% ~ 0.15
+    ]
+    if q.answer_type != "yes_no":
+        non_years = [n for n in claimed if not (n.is_integer() and 1000 <= abs(n) <= 2100)]
+        claimed = non_years or claimed  # a year is the answer only if it is the only new number
+    q_nums = arithmetic.numbers_in(q.question)
+    if any(_same_number(n, m) for n in claimed for m in q_nums):
+        return True
+    q_words = _tokens(q.question)
+    new_words = _tokens(claim.text) - _tokens(prompt)
+    answer_material = new_words - q_words
+    has_number_answer = bool(claimed)
+    if new_words and not answer_material and not has_number_answer:
+        return True
+    # yes/no confirmation: every named entity the claim adds is already in the question, so the
+    # verifier only has to say "yes" (catches verb-form changes like "wrote" -> "write")
+    entities = {w.lower() for w in re.findall(r"\b[A-Z][a-z]+", claim.text)} - _tokens(prompt)
+    entities -= _STOP
+    return q.answer_type == "yes_no" and bool(entities) and entities <= q_words
 
 
 def numeric_check(claim: Claim, prompt: str = "") -> tuple[str, str]:
     """Returns (status, detail): status in pass | fail | partial | unchecked.
     pass = recomputed value matches AND every other number in the claim is an operand or given in
     the prompt; partial = the value matches but the claim has other unverified numbers."""
-    if claim.evidence.type != "calculation" or not claim.evidence.expression:
-        return "unchecked", "no calculation expression"
+    if claim.evidence.type != "calculation":
+        return "unchecked", "not a calculation claim"
+    if not claim.evidence.expression:
+        return "fail", "calculation claim has no valid arithmetic expression to recompute"
     try:
         value = arithmetic.evaluate(claim.evidence.expression)
     except arithmetic.ArithmeticError_ as e:
-        return "unchecked", f"expression rejected: {e}"
+        return "fail", f"expression cannot be recomputed: {e}"
     # operands of the expression are inputs, not the claimed result (unless nothing else is left)
     operands = set(arithmetic.numbers_in(claim.evidence.expression))
     if not set(arithmetic.numbers_in(claim.text)) - operands:
         operands = set()
     if arithmetic.matches_claim(value, claim.text, exclude=operands):
-        known = set(arithmetic.numbers_in(claim.evidence.expression)) | set(
-            arithmetic.numbers_in(prompt)
-        )
+        ops = arithmetic.numbers_in(claim.evidence.expression)
+        known = set(ops) | {round(o * 100, 9) for o in ops} | set(arithmetic.numbers_in(prompt))
         rest = [n for n in arithmetic.numbers_in(claim.text) if n not in known]
         if all(arithmetic.matches_claim(value, f"{n:g}") for n in rest):
             return "pass", f"{claim.evidence.expression} = {value:g}"
@@ -216,6 +299,7 @@ class Pipeline:
         self.ab = set(ablations)
         self._emit = on_event or (lambda stage, payload: None)
         self._next_claim = 1
+        self._baseline = ""
         self._next_gap = 1
 
     def emit(self, stage: str, **payload: Any) -> None:
@@ -253,6 +337,7 @@ class Pipeline:
             self._plan(prompt, tools, st),
             self.r.text("generalist_answer", {"prompt": wrap_data(prompt)}),
         )  # a failing baseline call fails the job: there is nothing to fall back to
+        self._baseline = baseline
         self.emit("plan", plan=plan.model_dump())
         self.emit("baseline", chars=len(baseline))
         base: dict[str, Any] = {
@@ -300,8 +385,8 @@ class Pipeline:
                 "lead_planner",
                 {
                     "prompt": wrap_data(prompt),
-                    "available_tools": ", ".join(tools),
-                    "max_tasks": str(self.s.max_tasks),
+                    "available_tools": tools,
+                    "max_tasks": self.s.max_tasks,
                 },
                 Plan,
             )
@@ -330,30 +415,35 @@ class Pipeline:
         """Validate claims one by one, assign fresh unique ids, rewrite in-batch dependencies."""
         task_ids = {t.id for t in plan.tasks}
         mapping: dict[str, str] = {}
-        admitted: list[tuple[Claim, list[str]]] = []
+        admitted: list[tuple[Claim, list[str], list[str]]] = []
         for item in raw:
             if len(st.records) + len(admitted) >= self.s.max_claims:
                 st.warnings.append("claim cap reached; extra claims dropped")
                 break
+            item, notes = repair_claim(item)
             try:
                 c = Claim.model_validate(item)
             except ValidationError as e:
                 st.warnings.append(f"invalid {origin} claim dropped: {str(e).splitlines()[0]}")
                 continue
+            if notes:
+                st.warnings.append(f"{origin} claim repaired: {'; '.join(notes)}")
             new_id = f"C{self._next_claim}"
             self._next_claim += 1
             mapping[c.id] = new_id
             c.id = new_id
             c.task_id = force_task or (c.task_id if c.task_id in task_ids else plan.tasks[0].id)
-            admitted.append((c, list(c.evidence.depends_on)))
+            admitted.append((c, list(c.evidence.depends_on), notes))
         out = []
-        for c, deps in admitted:
+        for c, deps, notes in admitted:
             c.evidence.depends_on = [
                 mapping.get(d, d) for d in deps if mapping.get(d, d) in st.records or d in mapping
             ]
             st.records[c.id] = ClaimRecord(
                 claim=c, origin=origin, versions=[c.model_copy(deep=True)]
             )
+            if notes:
+                st.records[c.id].log("repair", notes=notes)
             out.append(c)
         return out
 
@@ -365,7 +455,7 @@ class Pipeline:
                 "claim_extractor",
                 {
                     "answer": wrap_data(baseline),
-                    "tasks_json": dumps([t.model_dump() for t in plan.tasks]),
+                    "tasks_json": [t.model_dump() for t in plan.tasks],
                 },
                 ClaimList,
             )
@@ -381,7 +471,7 @@ class Pipeline:
         self, prompt: str, plan: Plan, task: Task, st: TeamState, peer_answers: list[dict[str, str]]
     ) -> tuple[list[Gap], list[Message]]:
         deps = [
-            r.claim.text
+            {"id": r.claim.id, "text": r.claim.text}
             for r in st.records.values()
             if r.origin == "specialist" and r.claim.task_id in task.depends_on
         ]
@@ -396,12 +486,15 @@ class Pipeline:
             "specialist_worker",
             {
                 "prompt": wrap_data(prompt),
-                "task_json": dumps(task.model_dump()),
-                "dependency_claims_json": wrap_data(dumps(deps)),
-                "decisions_json": wrap_data(dumps(st.decisions)),
-                "peer_answers_json": wrap_data(dumps(peer_answers)),
+                "task_json": task.model_dump(),
+                "dependency_claims_json": deps,
+                "decisions_json": st.decisions,
+                "peer_answers_json": peer_answers,
                 "tool_results": wrap_data(tool_results),
-                "id_prefix": f"C{idx * 10}",
+                # id hints only: Python renumbers every admitted claim and gap to keep ids unique
+                "claim_ids": [f"C{idx * 100 + i}" for i in range(1, 21)],
+                "gap_ids": [f"G{idx * 10 + i}" for i in range(1, 6)],
+                "peer_tasks": [{"id": t.id, "goal": t.goal} for t in plan.tasks if t.id != task.id],
             },
             SpecialistOutput,
         )
@@ -531,7 +624,7 @@ class Pipeline:
                 "gap_answerer",
                 {
                     "question": wrap_data(question),
-                    "context_json": wrap_data(dumps(context)),
+                    "context_json": context,
                     "responder": responder,
                     "asker": asker,
                 },
@@ -563,7 +656,7 @@ class Pipeline:
         q = None
         for _ in range(2):  # one regeneration if the question leaks the claim
             q = await self.r.json(
-                "question_writer", {"claim_json": dumps(claim_view(c))}, VerificationQuestion
+                "question_writer", {"claim_json": claim_view(c)}, VerificationQuestion
             )
             q.claim_id = c.id
             if not question_leaks(q, c, prompt):
@@ -584,18 +677,40 @@ class Pipeline:
             except Exception as e:  # noqa: BLE001 - search is optional
                 log.info("verifier search failed: %s", type(e).__name__)
         variables = build_blind_verifier_vars(q, prompt, tool_results)
-        assert_blind(variables, c, prompt)
+        try:
+            assert_blind(variables, c, prompt, self._baseline)
+        except BlindInputLeak as e:
+            rec.log("verify", outcome="blind_guard", reason=str(e))
+            return {
+                **result,
+                "verdict": "unverifiable",
+                "basis": "unknown",
+                "reason": "blind_guard",
+            }
         v = await self.r.json("blind_verifier", variables, BlindVerification)
         v.claim_id = c.id
         cmp = await self.r.json(
             "comparer",
-            {"claim_json": dumps(claim_view(c)), "verifier_json": dumps(v.model_dump())},
+            {"claim_json": claim_view(c), "verifier_json": v.model_dump()},
             Comparison,
         )
-        if v.basis == "unknown" and cmp.verdict == "agree":
-            cmp.verdict = "unverifiable"  # an "unknown" independent answer cannot confirm anything
+        basis = v.basis
+        weak = v.basis == "unknown" or v.confidence == "low"
+        if weak:
+            basis = "unknown"  # an insufficient answer can never satisfy the given-information rule
+            if cmp.verdict == "agree":  # it cannot confirm; a disagreement still sends to revision
+                cmp.reason = (
+                    f"Insufficient independent answer (basis {v.basis}, confidence {v.confidence})."
+                )
+                cmp.verdict = "unverifiable"
+        if v.basis == "knowledge" and v.confidence != "high" and cmp.verdict == "agree":
+            # same-model memory checking itself: require high confidence before it can confirm
+            cmp.reason = "Knowledge-based independent answer below high confidence."
+            cmp.verdict = "unverifiable"
         blind_nums = arithmetic.numbers_in(v.answer)
-        if q.answer_type == "number" and v.basis != "unknown" and len(blind_nums) == 1:
+        bare_number = re.fullmatch(r"\s*-?[\d,]*\.?\d+\s*%?\s*", v.answer) is not None
+        # H2: only a bare number (no unit) may override the comparer; units stay the comparer's job
+        if q.answer_type == "number" and not weak and bare_number and len(blind_nums) == 1:
             exclude = set(arithmetic.numbers_in(q.question)) - {blind_nums[0]}
             py = "agree" if arithmetic.matches_claim(blind_nums[0], c.text, exclude) else "disagree"
             if py != cmp.verdict:
@@ -609,7 +724,7 @@ class Pipeline:
             numeric=numeric[0],
             numeric_detail=numeric[1],
         )
-        return {**result, "verdict": cmp.verdict, "basis": v.basis, "reason": cmp.reason}
+        return {**result, "verdict": cmp.verdict, "basis": basis, "reason": cmp.reason}
 
     async def _verify_safe(self, prompt: str, plan: Plan, rec: ClaimRecord) -> dict[str, Any]:
         try:
@@ -637,8 +752,8 @@ class Pipeline:
             rep = await self.r.json(
                 "consistency_checker",
                 {
-                    "claims_json": wrap_data(dumps([{"id": c.id, "text": c.text} for c in live])),
-                    "decisions_json": wrap_data(dumps(decisions)),
+                    "claims_json": [{"id": c.id, "text": c.text} for c in live],
+                    "decisions_json": decisions,
                 },
                 ConsistencyReport,
             )
@@ -709,19 +824,23 @@ class Pipeline:
                 "revision_worker",
                 {
                     "prompt": wrap_data(prompt),
-                    "claim_json": dumps(claim_view(old)),
+                    "claim_json": claim_view(old),
                     "problem": problem,
                 },
-                Claim,
+                RevisionOutput,
             )
         except ProviderError:
             return False
-        if (
-            new.id != old.id
-            or new.task_id != old.task_id
-            or normalise(new.text) == normalise(old.text)
-        ):
-            rec.log("revision", outcome="invalid", reason="id/task changed or text unchanged")
+        item, notes = repair_claim({**new.claims[0], "id": old.id, "task_id": old.task_id})
+        try:
+            new = Claim.model_validate(item)
+        except ValidationError as e:
+            rec.log("revision", outcome="invalid", reason=str(e).splitlines()[0])
+            return False
+        if notes:
+            rec.log("revision", repaired=notes)
+        if normalise(new.text) == normalise(old.text):
+            rec.log("revision", outcome="invalid", reason="text unchanged")
             return False
         new.evidence.depends_on = [
             d for d in new.evidence.depends_on if d in old.evidence.depends_on
@@ -763,12 +882,8 @@ class Pipeline:
                 "closed_book_writer",
                 {
                     "prompt": wrap_data(prompt),
-                    "claims_json": wrap_data(
-                        dumps([{"id": k, "text": c.text} for k, c in approved.items()])
-                    ),
-                    "assumptions_json": wrap_data(
-                        dumps([{"id": k, "text": c.text} for k, c in assumed.items()])
-                    ),
+                    "claims_json": [{"id": k, "text": c.text} for k, c in approved.items()],
+                    "assumptions_json": [{"id": k, "text": c.text} for k, c in assumed.items()],
                 },
                 FinalAnswer,
             )
@@ -827,9 +942,7 @@ class Pipeline:
                 if keep[i]
             ]
             try:
-                rep = await self.r.json(
-                    "leak_checker", {"items_json": wrap_data(dumps(payload))}, LeakReport
-                )
+                rep = await self.r.json("leak_checker", {"items_json": payload}, LeakReport)
                 verdicts = {r.index: r for r in rep.results}
                 for p in payload:
                     r = verdicts.get(p["index"])

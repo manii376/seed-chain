@@ -28,6 +28,13 @@ class SpecialistOutput(Wrapper):
     messages: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class RevisionOutput(Wrapper):
+    """revision_worker returns {"claims": [CLAIM]} with exactly one claim. The item is repaired,
+    given the original id/task by Python, and validated against CLAIM in the pipeline."""
+
+    claims: list[dict[str, Any]] = Field(min_length=1, max_length=1)
+
+
 class PairwiseVerdict(BaseModel):
     model_config = ConfigDict(extra="forbid")
     winner: Literal["A", "B", "tie"]

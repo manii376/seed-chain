@@ -30,11 +30,9 @@ def test_c1_arithmetic_dos_and_overflow_rejected_fast(expr):
     assert time.perf_counter() - t < 0.5
 
 
-def test_round_with_valid_ndigits_still_works():
-    assert (
-        arithmetic.evaluate("round(2.345, 2)") == 2.35
-        or arithmetic.evaluate("round(2.345, 2)") == 2.34
-    )
+def test_functions_are_no_longer_allowed():
+    with pytest.raises(arithmetic.ArithmeticError_, match="disallowed characters"):
+        arithmetic.evaluate("round(2.345, 2)")
 
 
 def test_h2b_trivial_expression_cannot_accept_unrelated_numbers():

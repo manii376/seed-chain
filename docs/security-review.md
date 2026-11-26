@@ -27,3 +27,22 @@ An independent, read-only `security-auditor` pass ran over the full implementati
 The test-engineer independently found 8 bugs. Fixed: the budget exhaustion that was swallowed (root cause: `BudgetExceeded` subclassed `ProviderError`), the fail-open leak checker, operand-based numeric passes, the comma rewrite inside function calls, the `< /data>` regex, duplicate decisions on specialist re-run, and backoff after the final attempt. One finding was a deliberate design choice, not a bug: an empty verified answer does not fall back to the baseline (see decisions.md).
 
 Verified OK by the auditor: blind-verifier input isolation, parameterised SQL, credential handling (SecretStr, no key in errors, logs or eval output), single-pass rendering, and that every loop is bounded.
+
+## Schema-update review (branch `prompt-schema-update`)
+
+The `security-auditor` ran an independent read-only pass over the schema-update diff. It found no critical issues. All high and medium findings are fixed, and each fix has a regression test in `tests/test_schema_update.py`.
+
+| ID | Severity | Finding | Resolution |
+|---|---|---|---|
+| H1 | high | A low-confidence `disagree` was downgraded to `unverifiable`, and the "given + given" rule then accepted the claim | Only `agree` is downgraded. A weak answer's basis becomes `unknown`, so the given rule cannot fire. **Fixed** |
+| H2 | high | The Python numeric override ignored units ("250 mm" vs "250 cm" became agree) | The override now applies only when the blind answer is a bare number; unit-bearing answers keep the comparer's verdict. **Fixed** |
+| M1 | medium | JSON-encoding hid `<\n/data>`, and zero-width or full-width tags bypassed neutralisation | Every string leaf is neutralised before encoding, after stripping format chars (Cf) and mapping look-alike brackets, and again after encoding. **Fixed** |
+| M2 | medium | A calculation claim whose expression was invalid or removed skipped the numeric check and could be accepted on the comparer alone | A missing or unevaluable expression on a calculation claim now **fails** the numeric check, which sends the claim to revision. One shared `valid_expression` rule covers the contract, repair and evaluator (`//` included). **Fixed** |
+| M3 | medium | Leak-detector false positives on percent inputs (15% vs 0.15) | Inputs are matched with percent/decimal equivalence. **Fixed** |
+| M4 | medium | A same-model `knowledge` answer at high confidence can confirm the model's own hallucination | **Documented limitation.** `knowledge` confirms only at high confidence; independent sources need search. |
+| L1 | low | Lexical leak-detector bypasses: number words, synonyms, unit rescaling, decimal commas | **Documented** (architecture.md "Blind verification enforcement") |
+| L2 | low | `assert_blind` rejected independent search results that quote the claim | Tool results are exempt from the claim-text check. **Fixed** |
+| L3 | low | Repair notes were not recorded in the claim's own history | They are now logged as a `repair` event. **Fixed** |
+| L4 | low | Prompt/Python mismatches (revision "keep unchanged", comparer at medium confidence, specialist example) | Prompts aligned. **Fixed** |
+
+The test-engineer also found three bugs: the contract accepted `//`, the percent-input leak false positive, and verb-form restatements ("wrote" → "write"). All three are fixed, the last via a yes/no named-entity rule.

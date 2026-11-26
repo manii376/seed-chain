@@ -1,7 +1,9 @@
 """Restricted arithmetic evaluator for model-generated expressions. Never uses eval/exec.
 
-Allowed: numeric literals, + - * / // % **, unary +/-, parentheses, and a few pure functions.
-Bounds: expression length, AST node count, exponent size and result magnitude.
+Allowed characters: digits, ".", + - * / **, parentheses and spaces (schema rule F; the same
+whitelist is enforced on CLAIM evidence.expression). Allowed syntax: numeric literals, binary
++ - * / **, unary + -. No names, calls, units, commas or "%": percentages must already be decimals.
+Bounds: expression length, AST node count, exponent size and the magnitude of every value.
 """
 
 from __future__ import annotations
@@ -15,40 +17,53 @@ MAX_LEN = 300
 MAX_NODES = 100
 MAX_EXPONENT = 100
 MAX_ABS = 1e15
+ALLOWED = re.compile(r"[0-9.+\-*/() ]+")
 
 _BINOPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
     ast.Mult: operator.mul,
     ast.Div: operator.truediv,
-    ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
     ast.Pow: operator.pow,
 }
 _UNARY = {ast.UAdd: operator.pos, ast.USub: operator.neg}
-_FUNCS = {"abs": abs, "round": round, "min": min, "max": max, "sqrt": math.sqrt}
 
 
 class ArithmeticError_(ValueError):
     """Expression rejected or not computable."""
 
 
-def evaluate(expression: str) -> float:
-    expr = expression.strip().replace("^", "**").replace("×", "*").replace("÷", "/")
-    if not re.search(r"[A-Za-z_]\s*\(", expr):  # inside calls, commas separate arguments
-        expr = re.sub(r"(?<=\d),(?=\d{3}\b)", "", expr)  # 1,200 -> 1200
+def validate(expression: str) -> str:
+    """Return the stripped expression if it uses only allowed characters, else raise."""
+    expr = expression.strip()
     if not expr or len(expr) > MAX_LEN:
         raise ArithmeticError_("empty or too long")
+    if not ALLOWED.fullmatch(expr):
+        bad = sorted(set(re.sub(r"[0-9.+\-*/() ]", "", expr)))
+        raise ArithmeticError_(f"disallowed characters: {''.join(bad)!r}")
+    if "//" in expr:
+        raise ArithmeticError_("floor division is not allowed")
+    return expr
+
+
+def valid_expression(expression: str) -> bool:
+    """The single expression rule shared by the CLAIM contract, repair_claim and evaluate."""
+    try:
+        validate(expression)
+    except ArithmeticError_:
+        return False
+    return True
+
+
+def evaluate(expression: str) -> float:
+    expr = validate(expression)
     try:
         tree = ast.parse(expr, mode="eval")
     except SyntaxError as e:
         raise ArithmeticError_(f"syntax: {e.msg}") from None
     if sum(1 for _ in ast.walk(tree)) > MAX_NODES:
         raise ArithmeticError_("too complex")
-    value = _eval(tree.body)
-    if not math.isfinite(value) or abs(value) > MAX_ABS:
-        raise ArithmeticError_("result out of range")
-    return float(value)
+    return float(_eval(tree.body))
 
 
 def _bounded(value: float) -> float:
@@ -68,27 +83,9 @@ def _eval(node: ast.AST) -> float:
             result = _BINOPS[type(node.op)](left, right)
         except (ZeroDivisionError, OverflowError, ValueError) as e:
             raise ArithmeticError_(str(e)) from None
-        if isinstance(result, complex) or abs(result) > MAX_ABS:  # bound every intermediate
-            raise ArithmeticError_("intermediate result out of range")
-        return result
+        return _bounded(result)  # bound every intermediate
     if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY:
         return _bounded(_UNARY[type(node.op)](_eval(node.operand)))
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id in _FUNCS
-        and not node.keywords
-        and 0 < len(node.args) <= 10
-    ):
-        args = [_eval(a) for a in node.args]
-        if node.func.id == "round" and not (
-            len(args) == 1 or (len(args) == 2 and type(args[1]) is int and -15 <= args[1] <= 15)
-        ):
-            raise ArithmeticError_("round() takes a value and an integer ndigits in [-15, 15]")
-        try:
-            return _bounded(_FUNCS[node.func.id](*args))
-        except (TypeError, ValueError, OverflowError) as e:
-            raise ArithmeticError_(str(e)) from None
     raise ArithmeticError_(f"disallowed element: {type(node).__name__}")
 
 

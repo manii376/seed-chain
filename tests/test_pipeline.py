@@ -1,6 +1,5 @@
 import asyncio
 import inspect
-import json
 
 import pytest
 
@@ -64,7 +63,7 @@ def test_specialists_in_a_layer_run_concurrently(settings):
                 self.peak = max(self.peak, self.inflight)
                 if self.inflight >= 2:
                     self.both.set()
-                task = json.loads(req.variables["task_json"])["id"]
+                task = req.variables["task_json"]["id"]
                 if task in ("T1", "T2") and not self.both.is_set():
                     await asyncio.wait_for(self.both.wait(), timeout=2)  # deadlocks if serial
                 self.inflight -= 1
@@ -80,7 +79,7 @@ def test_peer_ask_answered_and_asker_reruns(solve):
     t2 = [
         _load(x.variables["peer_answers_json"])
         for x in calls(p, "specialist_worker")
-        if json.loads(x.variables["task_json"])["id"] == "T2"
+        if x.variables["task_json"]["id"] == "T2"
     ]
     assert t2[0] == [] and len(t2) == 2
     assert t2[1][0]["answer"] == "The stated constraints apply." and t2[1][0]["from"] == "T1"
@@ -110,7 +109,7 @@ def test_blind_isolation(solve):
 
 def test_question_leak_makes_assumption(solve):
     def echo(v):
-        c = json.loads(v["claim_json"])
+        c = v["claim_json"]
         return {"claim_id": c["id"], "question": c["text"], "answer_type": "yes_no"}
 
     r, p = solve(handlers={"question_writer": echo}, ablations={"no_specialists"})
@@ -123,27 +122,32 @@ def test_question_leak_makes_assumption(solve):
 def test_revision_limit(solve):
     def disagree(v):
         return {
-            "claim_id": json.loads(v["claim_json"])["id"],
+            "claim_id": v["claim_json"]["id"],
             "verdict": "disagree",
             "reason": "no",
         }
 
     def revise(v):
-        c = json.loads(v["claim_json"])
-        return {**c, "text": c["text"] + " (rev)"}
+        c = v["claim_json"]
+        return {"claims": [{**c, "text": c["text"] + " (rev)"}]}
 
     def no_number(v):
         return {
             "claim_id": v["claim_id"],
             "answer": "no",
             "basis": "reasoning",
-            "confidence": "low",
+            "confidence": "medium",
         }
 
+    def neutral(v):  # the default "What is 120 * 0.15?" trips a question_leak false positive
+        return {"claim_id": v["claim_json"]["id"], "question": "Is it supported?",
+                "answer_type": "yes_no"}  # fmt: skip
+
     r, p = solve(
-        handlers={"comparer": disagree, "revision_worker": revise, "blind_verifier": no_number},
+        handlers={"comparer": disagree, "revision_worker": revise, "blind_verifier": no_number,
+                  "question_writer": neutral},
         ablations={"no_specialists"},
-    )
+    )  # fmt: skip
     t = trail(r)
     non_assumption = [c for c in t.values() if c["claim"]["kind"] != "assumption"]
     assert non_assumption
@@ -163,8 +167,8 @@ def test_consistency_conflict_triggers_revision(solve):
         }
 
     def revise(v):
-        c = json.loads(v["claim_json"])
-        return {**c, "text": c["text"] + " Revised."}
+        c = v["claim_json"]
+        return {"claims": [{**c, "text": c["text"] + " Revised."}]}
 
     r, _ = solve(handlers={"consistency_checker": checker, "revision_worker": revise},
                  ablations={"no_specialists"})  # fmt: skip
@@ -256,12 +260,12 @@ def test_dependency_on_rejected_claim_becomes_assumption(solve):
         return {"claims": [c1, c2]}
 
     def comparer(v):
-        c = json.loads(v["claim_json"])
+        c = v["claim_json"]
         bad = "bridge" in c["text"]
         return {"claim_id": c["id"], "verdict": "disagree" if bad else "agree", "reason": "r"}
 
     def no_change(v):
-        return json.loads(v["claim_json"])  # unchanged text -> revision invalid -> rejected
+        return {"claims": [v["claim_json"]]}  # unchanged text -> revision invalid -> rejected
 
     r, _ = solve(handlers={"claim_extractor": extractor, "comparer": comparer,
                            "revision_worker": no_change}, ablations={"no_specialists"})  # fmt: skip
