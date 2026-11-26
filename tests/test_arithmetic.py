@@ -8,12 +8,12 @@ from seed_chain.arithmetic import ArithmeticError_, evaluate, matches_claim
     [
         ("2+3*4", 14),
         ("(2+3)*4", 20),
-        ("2^10", 1024),
-        ("1,200*2", 2400),
+        ("2**10", 1024),
+        ("1200 * 2", 2400),
         ("-3+5", 2),
-        ("7//2 + 7%2", 4),
-        ("sqrt(16) + abs(-1) + max(1, 2)", 7),
-        ("120*0.15", 18),
+        ("7 / 2 - (-1)", 4.5),
+        ("120 * 0.15", 18),
+        ("+2 ** -1", 0.5),
     ],
 )
 def test_values(expr, value):
@@ -40,15 +40,21 @@ def test_values(expr, value):
         "'a'*3",
         "1" * 301,
         "",
+        "2^10",
+        "1,200*2",
+        "7//2",
+        "7%2",
+        "sqrt(16)",
+        "abs(-1)",
+        "min(5,100)",
+        "1e5",
+        "5 km",
+        "$5",
     ],
 )
 def test_rejects(expr):
     with pytest.raises(ArithmeticError_):
         evaluate(expr)
-
-
-def test_comma_inside_function_call_is_argument_separator():
-    assert evaluate("min(5,100)") == 5
 
 
 @pytest.mark.parametrize(

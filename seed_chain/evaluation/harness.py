@@ -194,7 +194,7 @@ async def judge_unsupported(
         "unsupported_claim_judge",
         {
             "prompt": wrap_data(item["prompt"]),
-            "sentences_json": wrap_data(json.dumps(payload, ensure_ascii=False)),
+            "sentences_json": payload,
             "reference": wrap_data(item.get("reference", "")),
         },
         LeakReport,

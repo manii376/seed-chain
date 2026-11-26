@@ -13,12 +13,13 @@ from seed_chain.provider import Completion, LLMRequest
 Handler = Callable[[dict[str, str]], object]
 
 
-def _unwrap(v: str) -> str:
-    return re.sub(r"^<data>\n|\n</data>$", "", v)
+def _unwrap(v: object) -> str:
+    return re.sub(r"^<data>\n|\n</data>$", "", str(v))
 
 
-def _load(v: str) -> object:
-    return json.loads(_unwrap(v))
+def _load(v: object) -> object:
+    """Template variables are native values; tolerate JSON strings too (older test handlers)."""
+    return json.loads(_unwrap(v)) if isinstance(v, str) else v
 
 
 def _claim(cid: str, task: str, text: str, kind: str, etype: str, expr: str | None = None) -> dict:
@@ -60,14 +61,14 @@ def claim_extractor(v: dict[str, str]) -> object:
     return {
         "claims": [
             _claim("C1", "T1", "The process requires approval.", "fact", "given"),
-            _claim("C2", "T2", "15% of 120 is 18.", "number", "calculation", "120*0.15"),
+            _claim("C2", "T2", "15% of 120 is 18.", "number", "calculation", "120 * 0.15"),
             _claim(
                 "C3",
                 "T2",
                 "Three batches of 7 units give 22 units.",
                 "number",
                 "calculation",
-                "3*7",
+                "3 * 7",
             ),
             _claim("C4", "T3", "Demand is assumed to be stable.", "assumption", "assumption"),
         ]
@@ -75,14 +76,14 @@ def claim_extractor(v: dict[str, str]) -> object:
 
 
 def specialist_worker(v: dict[str, str]) -> object:
-    task = json.loads(v["task_json"])
-    p = v["id_prefix"]
+    task = _load(v["task_json"])
+    ids = v["claim_ids"]
     tid = task["id"]
     if tid == "T1":
         return {
             "claims": [
                 _claim(
-                    f"{p}1", tid, "The request must follow the stated constraints.", "fact", "given"
+                    ids[0], tid, "The request must follow the stated constraints.", "fact", "given"
                 )
             ],
             "gaps": [
@@ -101,7 +102,7 @@ def specialist_worker(v: dict[str, str]) -> object:
     if tid == "T2":
         return {
             "claims": [
-                _claim(f"{p}1", tid, "Doubling 18 gives 36.", "number", "calculation", "18*2")
+                _claim(ids[0], tid, "Doubling 18 gives 36.", "number", "calculation", "18 * 2")
             ],
             "gaps": [],
             "messages": [
@@ -111,7 +112,7 @@ def specialist_worker(v: dict[str, str]) -> object:
     return {
         "claims": [
             _claim(
-                f"{p}1",
+                ids[0],
                 tid,
                 "Proceeding in three batches is recommended.",
                 "recommendation",
@@ -130,7 +131,7 @@ def gap_answerer(v: dict[str, str]) -> object:
 
 
 def question_writer(v: dict[str, str]) -> object:
-    c = json.loads(v["claim_json"])
+    c = _load(v["claim_json"])
     expr = c["evidence"].get("expression")
     if expr:
         return {"claim_id": c["id"], "question": f"What is {expr}?", "answer_type": "number"}
@@ -156,8 +157,8 @@ def blind_verifier(v: dict[str, str]) -> object:
 
 
 def comparer(v: dict[str, str]) -> object:
-    c = json.loads(v["claim_json"])
-    ans = json.loads(v["verifier_json"])
+    c = _load(v["claim_json"])
+    ans = _load(v["verifier_json"])
     nums = arithmetic.numbers_in(ans["answer"])
     if nums:
         ok = arithmetic.matches_claim(nums[0], c["text"])
@@ -171,13 +172,13 @@ def consistency_checker(v: dict[str, str]) -> object:
 
 
 def revision_worker(v: dict[str, str]) -> object:
-    c = json.loads(v["claim_json"])
+    c = _load(v["claim_json"])
     expr = c["evidence"].get("expression")
     if expr:
         value = f"{arithmetic.evaluate(expr):g}"
         nums = re.findall(r"\d+(?:\.\d+)?", c["text"])
         c["text"] = c["text"][::-1].replace(nums[-1][::-1], value[::-1], 1)[::-1]
-        return c
+        return {"claims": [c]}
     c["kind"] = "assumption"
     c["evidence"] = {
         "type": "assumption",
@@ -186,7 +187,7 @@ def revision_worker(v: dict[str, str]) -> object:
         "depends_on": [],
     }
     c["text"] = "Assumption: " + c["text"]
-    return c
+    return {"claims": [c]}
 
 
 def closed_book_writer(v: dict[str, str]) -> object:
