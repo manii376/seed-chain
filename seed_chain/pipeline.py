@@ -1,0 +1,918 @@
+"""Deterministic Chain of Command orchestration. Python, not an LLM, makes every state transition."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+from collections.abc import Callable
+from typing import Any
+
+from pydantic import ValidationError
+
+from seed_chain import arithmetic
+from seed_chain.config import Settings
+from seed_chain.contracts import (
+    BlindVerification,
+    Claim,
+    Comparison,
+    ConsistencyReport,
+    FinalAnswer,
+    Gap,
+    LeakReport,
+    Message,
+    Plan,
+    Sentence,
+    Task,
+    VerificationQuestion,
+)
+from seed_chain.models import ClaimList, ClaimRecord, SpecialistOutput, TeamState
+from seed_chain.prompts import wrap_data
+from seed_chain.provider import BudgetExceeded, ProviderError, Runner
+from seed_chain.search import NullSearch, SearchTool, format_results
+
+log = logging.getLogger(__name__)
+EventSink = Callable[[str, dict[str, Any]], None]
+ABLATIONS = {
+    "no_specialists",
+    "no_communication",
+    "no_verification",
+    "no_numeric",
+    "no_consistency",
+    "no_revision",
+    "no_leak_check",
+}
+
+
+class InputError(ValueError):
+    pass
+
+
+def dumps(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def normalise(text: str) -> str:
+    text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text.lower())
+    return " ".join(re.sub(r"[^\w.%]+", " ", text).split())
+
+
+def claim_view(c: Claim) -> dict[str, Any]:
+    return c.model_dump()
+
+
+# ---------------------------------------------------------------- plan helpers
+
+
+def topo_layers(tasks: list[Task]) -> list[list[Task]]:
+    """Kahn layering; raises ValueError on a dependency cycle."""
+    remaining = {t.id: t for t in tasks}
+    done: set[str] = set()
+    layers: list[list[Task]] = []
+    while remaining:
+        layer = [t for t in remaining.values() if set(t.depends_on) <= done]
+        if not layer:
+            raise ValueError("dependency cycle in plan")
+        layers.append(layer)
+        for t in layer:
+            done.add(t.id)
+            del remaining[t.id]
+    return layers
+
+
+def single_task_plan(prompt: str, tools: list[str]) -> Plan:
+    return Plan(
+        understanding="Fallback plan: the whole request as one task.",
+        constraints=[],
+        tasks=[
+            Task(
+                id="T1",
+                goal="Answer the complete user request.",
+                inputs=["user prompt"],
+                output="claims",
+                depends_on=[],
+                tools=[t for t in tools if t != "none"] or ["none"],
+            )
+        ],
+        parallelisable=False,
+        notes="Planner output was unusable; Python substituted a single-task plan.",
+    )
+
+
+# ---------------------------------------------------------------- blind verification
+
+
+def build_blind_verifier_vars(
+    question: VerificationQuestion, prompt: str, tool_results: str
+) -> dict[str, str]:
+    """The ONLY constructor of blind_verifier inputs. It has no claim parameter by design."""
+    return {
+        "prompt": wrap_data(prompt),
+        "question": wrap_data(question.question),
+        "answer_type": question.answer_type,
+        "claim_id": question.claim_id,
+        "tool_results": wrap_data(tool_results),
+    }
+
+
+def assert_blind(variables: dict[str, str], claim: Claim, prompt: str) -> None:
+    """Second layer: the claim sentence must not appear in verifier inputs (unless the user prompt
+    itself contains it, in which case it is given information, not a leak)."""
+    needle = normalise(claim.text)
+    if needle and needle in normalise(prompt):
+        return
+    for key, value in variables.items():
+        if key in ("question", "answer_type", "claim_id") and needle and needle in normalise(value):
+            raise AssertionError(f"blind verifier input {key!r} contains claim {claim.id}")
+
+
+def question_leaks(q: VerificationQuestion, claim: Claim, prompt: str) -> bool:
+    nq = normalise(q.question)
+    if normalise(claim.text) in nq:
+        return True
+    words = {w.strip(".") for w in normalise(claim.text).split() if len(w.strip(".")) > 3}
+    q_words = {w.strip(".") for w in nq.split()}
+    if q.answer_type == "yes_no" and len(words) >= 3 and words <= q_words:
+        return True  # a yes/no question that restates the whole claim just asks for confirmation
+    if claim.kind == "number" or q.answer_type == "number":
+        inputs = set(arithmetic.numbers_in(claim.evidence.expression or ""))
+        inputs |= set(arithmetic.numbers_in(prompt))
+        claimed = set(arithmetic.numbers_in(claim.text)) - inputs
+        if claimed & set(arithmetic.numbers_in(q.question)):
+            return True
+    return False
+
+
+def numeric_check(claim: Claim, prompt: str = "") -> tuple[str, str]:
+    """Returns (status, detail): status in pass | fail | partial | unchecked.
+    pass = recomputed value matches AND every other number in the claim is an operand or given in
+    the prompt; partial = the value matches but the claim has other unverified numbers."""
+    if claim.evidence.type != "calculation" or not claim.evidence.expression:
+        return "unchecked", "no calculation expression"
+    try:
+        value = arithmetic.evaluate(claim.evidence.expression)
+    except arithmetic.ArithmeticError_ as e:
+        return "unchecked", f"expression rejected: {e}"
+    # operands of the expression are inputs, not the claimed result (unless nothing else is left)
+    operands = set(arithmetic.numbers_in(claim.evidence.expression))
+    if not set(arithmetic.numbers_in(claim.text)) - operands:
+        operands = set()
+    if arithmetic.matches_claim(value, claim.text, exclude=operands):
+        known = set(arithmetic.numbers_in(claim.evidence.expression)) | set(
+            arithmetic.numbers_in(prompt)
+        )
+        rest = [n for n in arithmetic.numbers_in(claim.text) if n not in known]
+        if all(arithmetic.matches_claim(value, f"{n:g}") for n in rest):
+            return "pass", f"{claim.evidence.expression} = {value:g}"
+        return "partial", f"{claim.evidence.expression} = {value:g}; other numbers unverified"
+    return "fail", f"{claim.evidence.expression} evaluates to {value:g}, not the value in the claim"
+
+
+def decide(
+    claim: Claim,
+    verdict: str,
+    basis: str,
+    numeric: str,
+    in_conflict: bool,
+) -> tuple[str, str]:
+    """Ordered first-match decision table (docs/architecture.md)."""
+    if claim.kind == "assumption" or claim.evidence.type == "assumption":
+        return "assumption", "claim is an explicit assumption"
+    if numeric == "fail":
+        return "revise", "numeric recomputation mismatch"
+    if verdict == "disagree":
+        return "revise", "independent answer disagrees"
+    if in_conflict:
+        return "revise", "contradicts another claim or decision"
+    if numeric == "pass":
+        return "accepted", "numeric recomputation matches"
+    if verdict == "agree":
+        return "accepted", "independent answer agrees"
+    if claim.evidence.type == "given" and basis == "given":
+        return "accepted", "given information, independently located"
+    return "assumption", "could not be independently verified"
+
+
+# ---------------------------------------------------------------- pipeline
+
+
+class Pipeline:
+    def __init__(
+        self,
+        runner: Runner,
+        settings: Settings,
+        search: SearchTool | None = None,
+        ablations: set[str] | frozenset[str] = frozenset(),
+        on_event: EventSink | None = None,
+    ) -> None:
+        unknown = set(ablations) - ABLATIONS
+        if unknown:
+            raise ValueError(f"unknown ablations {sorted(unknown)}")
+        self.r = runner
+        self.s = settings
+        self.search = search or NullSearch()
+        self.ab = set(ablations)
+        self._emit = on_event or (lambda stage, payload: None)
+        self._next_claim = 1
+        self._next_gap = 1
+
+    def emit(self, stage: str, **payload: Any) -> None:
+        self._emit(stage, payload)
+
+    def check_prompt(self, prompt: str) -> str:
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise InputError("prompt must be a non-empty string")
+        if len(prompt) > self.s.max_prompt_chars:
+            raise InputError(f"prompt exceeds {self.s.max_prompt_chars} characters")
+        return prompt.strip()
+
+    # ---------------- baseline
+
+    async def baseline(self, prompt: str) -> dict[str, Any]:
+        prompt = self.check_prompt(prompt)
+        t0 = time.perf_counter()
+        answer = await self.r.text("generalist_answer", {"prompt": wrap_data(prompt)})
+        self.emit("baseline", chars=len(answer))
+        return {
+            "mode": "baseline",
+            "answer": answer,
+            "usage": self._usage(),
+            "latency_s": round(time.perf_counter() - t0, 3),
+        }
+
+    # ---------------- team
+
+    async def solve(self, prompt: str) -> dict[str, Any]:
+        prompt = self.check_prompt(prompt)
+        t0 = time.perf_counter()
+        st = TeamState()
+        tools = ["calculator", "none"] + (["search"] if self.search.available else [])
+        plan, baseline = await asyncio.gather(
+            self._plan(prompt, tools, st),
+            self.r.text("generalist_answer", {"prompt": wrap_data(prompt)}),
+        )  # a failing baseline call fails the job: there is nothing to fall back to
+        self.emit("plan", plan=plan.model_dump())
+        self.emit("baseline", chars=len(baseline))
+        base: dict[str, Any] = {
+            "mode": "solve",
+            "plan": plan.model_dump(),
+            "baseline_answer": baseline,
+        }
+        try:
+            await self._extract(baseline, plan, st)
+            if "no_specialists" not in self.ab:
+                await self._specialists(prompt, plan, st)
+            await self._verify_and_decide(prompt, plan, st)
+            final, removed = await self._write(prompt, st)  # only BudgetExceeded escapes _write
+        except (ProviderError, BudgetExceeded) as e:
+            # The team could not finish: the (disclosed, unverified) baseline is the best available.
+            st.warnings.append(f"team pipeline stopped: {e}")
+            self.emit("fallback", reason=str(e))
+            return {
+                **base,
+                "status": "completed",
+                "fallback": {"used": "baseline", "reason": str(e)},
+                "final_answer": None,
+                "final_text": baseline,
+                **self._trail(st),
+                "usage": self._usage(),
+                "latency_s": round(time.perf_counter() - t0, 3),
+            }
+        return {
+            **base,
+            "status": "completed",
+            "fallback": None,
+            "final_answer": final.model_dump(),
+            "final_text": render_text(final),
+            "removed_sentences": removed,
+            **self._trail(st),
+            "usage": self._usage(),
+            "latency_s": round(time.perf_counter() - t0, 3),
+        }
+
+    # ---------------- step 1: plan
+
+    async def _plan(self, prompt: str, tools: list[str], st: TeamState) -> Plan:
+        try:
+            plan = await self.r.json(
+                "lead_planner",
+                {
+                    "prompt": wrap_data(prompt),
+                    "available_tools": ", ".join(tools),
+                    "max_tasks": str(self.s.max_tasks),
+                },
+                Plan,
+            )
+            tasks = plan.tasks[: self.s.max_tasks]
+            keep = {t.id for t in tasks}
+            for t in tasks:
+                t.depends_on = [d for d in t.depends_on if d in keep]
+                t.tools = [x for x in t.tools if x in tools] or ["none"]
+            plan.tasks = tasks
+            topo_layers(tasks)
+            return plan
+        except (ProviderError, ValueError, ValidationError) as e:
+            st.warnings.append(f"planner fallback: {e}")
+            return single_task_plan(prompt, tools)
+
+    # ---------------- claim admission
+
+    def _admit(
+        self,
+        raw: list[dict[str, Any]],
+        origin: str,
+        st: TeamState,
+        plan: Plan,
+        force_task: str | None,
+    ) -> list[Claim]:
+        """Validate claims one by one, assign fresh unique ids, rewrite in-batch dependencies."""
+        task_ids = {t.id for t in plan.tasks}
+        mapping: dict[str, str] = {}
+        admitted: list[tuple[Claim, list[str]]] = []
+        for item in raw:
+            if len(st.records) + len(admitted) >= self.s.max_claims:
+                st.warnings.append("claim cap reached; extra claims dropped")
+                break
+            try:
+                c = Claim.model_validate(item)
+            except ValidationError as e:
+                st.warnings.append(f"invalid {origin} claim dropped: {str(e).splitlines()[0]}")
+                continue
+            new_id = f"C{self._next_claim}"
+            self._next_claim += 1
+            mapping[c.id] = new_id
+            c.id = new_id
+            c.task_id = force_task or (c.task_id if c.task_id in task_ids else plan.tasks[0].id)
+            admitted.append((c, list(c.evidence.depends_on)))
+        out = []
+        for c, deps in admitted:
+            c.evidence.depends_on = [
+                mapping.get(d, d) for d in deps if mapping.get(d, d) in st.records or d in mapping
+            ]
+            st.records[c.id] = ClaimRecord(
+                claim=c, origin=origin, versions=[c.model_copy(deep=True)]
+            )
+            out.append(c)
+        return out
+
+    # ---------------- step 3: extraction
+
+    async def _extract(self, baseline: str, plan: Plan, st: TeamState) -> None:
+        try:
+            cl = await self.r.json(
+                "claim_extractor",
+                {
+                    "answer": wrap_data(baseline),
+                    "tasks_json": dumps([t.model_dump() for t in plan.tasks]),
+                },
+                ClaimList,
+            )
+        except ProviderError as e:
+            st.warnings.append(f"claim extraction failed: {e}")
+            return
+        claims = self._admit(cl.claims, "baseline", st, plan, force_task=None)
+        self.emit("extract", claims=[c.model_dump() for c in claims])
+
+    # ---------------- steps 4-5: specialists and communication
+
+    async def _run_specialist(
+        self, prompt: str, plan: Plan, task: Task, st: TeamState, peer_answers: list[dict[str, str]]
+    ) -> tuple[list[Gap], list[Message]]:
+        deps = [
+            r.claim.text
+            for r in st.records.values()
+            if r.origin == "specialist" and r.claim.task_id in task.depends_on
+        ]
+        tool_results = "(no tool results)"
+        if "search" in task.tools and self.search.available:
+            try:
+                tool_results = format_results(await self.search.search(task.goal))
+            except Exception as e:  # noqa: BLE001 - search is optional; never fatal
+                st.warnings.append(f"search failed for {task.id}: {type(e).__name__}")
+        idx = [t.id for t in plan.tasks].index(task.id) + 1
+        out = await self.r.json(
+            "specialist_worker",
+            {
+                "prompt": wrap_data(prompt),
+                "task_json": dumps(task.model_dump()),
+                "dependency_claims_json": wrap_data(dumps(deps)),
+                "decisions_json": wrap_data(dumps(st.decisions)),
+                "peer_answers_json": wrap_data(dumps(peer_answers)),
+                "tool_results": wrap_data(tool_results),
+                "id_prefix": f"C{idx * 10}",
+            },
+            SpecialistOutput,
+        )
+        self._admit(out.claims, "specialist", st, plan, force_task=task.id)
+        gaps: list[Gap] = []
+        for g in out.gaps[:5]:
+            try:
+                gap = Gap.model_validate({**g, "id": f"G{self._next_gap}", "asked_by": task.id})
+            except ValidationError:
+                continue
+            self._next_gap += 1
+            gaps.append(gap)
+        msgs: list[Message] = []
+        valid_targets = {t.id for t in plan.tasks} | {"lead", "all"}
+        for m in out.messages[:5]:
+            try:
+                msg = Message.model_validate({**m, "from": task.id})
+            except ValidationError:
+                continue
+            if msg.to not in valid_targets or msg.to == task.id:
+                msg.to = "lead"
+            msgs.append(msg)
+        st.gaps += gaps
+        st.messages += msgs
+        for msg in msgs:
+            if msg.type == "decision" and len(st.decisions) < 20:
+                st.decisions.append(f"{msg.from_}: {msg.body[:300]}")
+            elif msg.type == "conflict":
+                st.conflicts.append(
+                    {"source": "message", "from": msg.from_, "to": msg.to, "reason": msg.body}
+                )
+        return gaps, msgs
+
+    async def _specialists(self, prompt: str, plan: Plan, st: TeamState) -> None:
+        layers = topo_layers(plan.tasks)
+        pending: dict[str, list[Gap | Message]] = {}
+        for layer in layers:
+            results = await asyncio.gather(
+                *(self._run_specialist(prompt, plan, t, st, []) for t in layer),
+                return_exceptions=True,
+            )
+            for t, res in zip(layer, results, strict=True):
+                if isinstance(res, BudgetExceeded):
+                    raise res
+                if isinstance(res, BaseException):
+                    if not isinstance(res, ProviderError):
+                        raise res
+                    st.warnings.append(f"specialist {t.id} failed: {res}")
+                    continue
+                gaps, msgs = res
+                pending[t.id] = [*gaps, *[m for m in msgs if m.type == "ask"]]
+        self.emit("specialists", claims=sum(r.origin == "specialist" for r in st.records.values()))
+        if "no_communication" in self.ab or self.s.communication_rounds < 1:
+            st.open_gaps += [x for items in pending.values() for x in items if isinstance(x, Gap)]
+            return
+        # One bounded communication round: route every ask/GAP, then re-run askers that got answers.
+        answers: dict[str, list[dict[str, str]]] = {}
+        jobs = [(asker, item) for asker, items in pending.items() for item in items]
+        routed = await asyncio.gather(*(self._route(prompt, plan, a, i, st) for a, i in jobs))
+        for (asker, item), answer in zip(jobs, routed, strict=True):
+            question = item.question if isinstance(item, Gap) else item.body
+            if answer is None:
+                if isinstance(item, Gap):
+                    st.open_gaps.append(item)
+                continue
+            answers.setdefault(asker, []).append({"question": question, **answer})
+        self.emit("communication", routed=len(jobs), answered=sum(len(v) for v in answers.values()))
+        for asker, peer_answers in answers.items():
+            task = next(t for t in plan.tasks if t.id == asker)
+            # re-run replaces the asker's unverified claims; its new GAPs stay open (not routed again)
+            for cid in [
+                k
+                for k, r in st.records.items()
+                if r.origin == "specialist" and r.claim.task_id == asker
+            ]:
+                del st.records[cid]
+            st.decisions = [d for d in st.decisions if not d.startswith(f"{asker}: ")]
+            st.messages = [m for m in st.messages if m.from_ != asker]
+            st.conflicts = [c for c in st.conflicts if c.get("from") != asker]
+            try:
+                gaps, _ = await self._run_specialist(prompt, plan, task, st, peer_answers)
+            except BudgetExceeded:
+                raise
+            except ProviderError as e:
+                st.warnings.append(f"specialist re-run {asker} failed: {e}")
+                continue
+            st.open_gaps += gaps
+
+    async def _route(
+        self, prompt: str, plan: Plan, asker: str, item: Gap | Message, st: TeamState
+    ) -> dict[str, str] | None:
+        """Answer an ask/GAP from existing context; None means unanswered (it stays a GAP)."""
+        if isinstance(item, Gap) and item.route == "tool":
+            if not self.search.available:
+                return None
+            try:
+                found = await self.search.search(item.question)
+            except Exception:  # noqa: BLE001
+                return None
+            return {"from": "tool", "answer": format_results(found)} if found else None
+        if isinstance(item, Message):
+            responder = item.to if item.to.startswith("T") else "lead"
+            question = item.body
+        else:
+            responder = "lead"
+            question = item.question
+            if item.route == "peer":
+                others = [t.id for t in plan.tasks if t.id != asker]
+                responder = others[0] if len(others) == 1 else "lead"
+        if responder == "lead":
+            context = {
+                "understanding": plan.understanding,
+                "constraints": plan.constraints,
+                "decisions": st.decisions,
+                "claims": [r.claim.text for r in st.records.values() if r.claim.task_id != asker],
+            }
+        else:
+            task = next(t for t in plan.tasks if t.id == responder)
+            context = {
+                "goal": task.goal,
+                "claims": [
+                    r.claim.text for r in st.records.values() if r.claim.task_id == responder
+                ],
+            }
+        try:
+            msg = await self.r.json(
+                "gap_answerer",
+                {
+                    "question": wrap_data(question),
+                    "context_json": wrap_data(dumps(context)),
+                    "responder": responder,
+                    "asker": asker,
+                },
+                Message,
+            )
+        except BudgetExceeded:
+            raise
+        except ProviderError:
+            return None
+        msg.from_, msg.to, msg.type = responder, asker, "answer"
+        st.messages.append(msg)
+        if msg.body.strip().strip(".").upper() == "UNKNOWN" or not msg.body.strip():
+            return None
+        return {"from": responder, "answer": msg.body}
+
+    # ---------------- steps 6-8: verification, consistency, decisions, revision
+
+    async def _verify(self, prompt: str, plan: Plan, rec: ClaimRecord) -> dict[str, Any]:
+        c = rec.claim
+        numeric = ("unchecked", "ablated") if "no_numeric" in self.ab else numeric_check(c, prompt)
+        result: dict[str, Any] = {"numeric": numeric[0], "numeric_detail": numeric[1]}
+        if "no_verification" in self.ab:
+            return {
+                **result,
+                "verdict": "agree",
+                "basis": "unknown",
+                "reason": "verification ablated",
+            }
+        q = None
+        for _ in range(2):  # one regeneration if the question leaks the claim
+            q = await self.r.json(
+                "question_writer", {"claim_json": dumps(claim_view(c))}, VerificationQuestion
+            )
+            q.claim_id = c.id
+            if not question_leaks(q, c, prompt):
+                break
+        else:
+            rec.log("verify", outcome="question_leak", question=q.question if q else None)
+            return {
+                **result,
+                "verdict": "unverifiable",
+                "basis": "unknown",
+                "reason": "question_leak",
+            }
+        task = next((t for t in plan.tasks if t.id == c.task_id), None)
+        tool_results = "(no tool results)"
+        if task and "search" in task.tools and self.search.available:
+            try:  # verifier searches from the neutral question only, never from the claim
+                tool_results = format_results(await self.search.search(q.question))
+            except Exception as e:  # noqa: BLE001 - search is optional
+                log.info("verifier search failed: %s", type(e).__name__)
+        variables = build_blind_verifier_vars(q, prompt, tool_results)
+        assert_blind(variables, c, prompt)
+        v = await self.r.json("blind_verifier", variables, BlindVerification)
+        v.claim_id = c.id
+        cmp = await self.r.json(
+            "comparer",
+            {"claim_json": dumps(claim_view(c)), "verifier_json": dumps(v.model_dump())},
+            Comparison,
+        )
+        if v.basis == "unknown" and cmp.verdict == "agree":
+            cmp.verdict = "unverifiable"  # an "unknown" independent answer cannot confirm anything
+        blind_nums = arithmetic.numbers_in(v.answer)
+        if q.answer_type == "number" and v.basis != "unknown" and len(blind_nums) == 1:
+            exclude = set(arithmetic.numbers_in(q.question)) - {blind_nums[0]}
+            py = "agree" if arithmetic.matches_claim(blind_nums[0], c.text, exclude) else "disagree"
+            if py != cmp.verdict:
+                cmp.reason = f"Python numeric comparison overrides comparer ({cmp.verdict})."
+                cmp.verdict = py
+        rec.log(
+            "verify",
+            question=q.model_dump(),
+            blind_answer=v.model_dump(),
+            comparison=cmp.model_dump(),
+            numeric=numeric[0],
+            numeric_detail=numeric[1],
+        )
+        return {**result, "verdict": cmp.verdict, "basis": v.basis, "reason": cmp.reason}
+
+    async def _verify_safe(self, prompt: str, plan: Plan, rec: ClaimRecord) -> dict[str, Any]:
+        try:
+            return await self._verify(prompt, plan, rec)
+        except BudgetExceeded:
+            raise
+        except ProviderError as e:  # one claim's failure makes it unverifiable, not the job failed
+            rec.log("verify", outcome="error", reason=str(e))
+            return {
+                "numeric": "unchecked",
+                "numeric_detail": "",
+                "verdict": "unverifiable",
+                "basis": "unknown",
+                "reason": "verification error",
+            }
+
+    async def _consistency(self, st: TeamState, focus: set[str]) -> set[str]:
+        if "no_consistency" in self.ab:
+            return set()
+        live = [r.claim for r in st.records.values() if r.status not in ("rejected",)]
+        if len(live) < 2 and not st.decisions:
+            return set()
+        decisions = [{"id": f"D{i + 1}", "text": d} for i, d in enumerate(st.decisions)]
+        try:
+            rep = await self.r.json(
+                "consistency_checker",
+                {
+                    "claims_json": wrap_data(dumps([{"id": c.id, "text": c.text} for c in live])),
+                    "decisions_json": wrap_data(dumps(decisions)),
+                },
+                ConsistencyReport,
+            )
+        except ProviderError as e:
+            st.warnings.append(f"consistency check failed: {e}")
+            return set()
+        flagged: set[str] = set()
+        for conf in rep.conflicts:
+            ids = [i for i in conf.claims if i in st.records]
+            if not ids or not (set(ids) & focus):
+                continue
+            st.conflicts.append({"source": "checker", "claims": ids, "reason": conf.reason})
+            flagged |= set(ids) & focus
+        self.emit("consistency", conflicts=len(rep.conflicts))
+        return flagged
+
+    async def _verify_and_decide(self, prompt: str, plan: Plan, st: TeamState) -> None:
+        pending = [cid for cid, r in st.records.items() if r.status == "pending"]
+        max_rounds = 0 if "no_revision" in self.ab else min(self.s.max_revisions, 2)
+        for rnd in range(max_rounds + 1):
+            if not pending:
+                break
+            recs = [st.records[cid] for cid in pending]
+            results = await asyncio.gather(*(self._verify_safe(prompt, plan, r) for r in recs))
+            conflicted = await self._consistency(st, set(pending))
+            to_revise: list[tuple[ClaimRecord, str]] = []
+            for rec, res in zip(recs, results, strict=True):
+                status, reason = decide(
+                    rec.claim,
+                    res["verdict"],
+                    res["basis"],
+                    res["numeric"],
+                    rec.claim.id in conflicted,
+                )
+                if status == "revise" and res["numeric"] == "fail":
+                    reason = res["numeric_detail"]
+                rec.log("decision", round=rnd, status=status, reason=reason)
+                if status == "revise":
+                    if rnd >= max_rounds:
+                        rec.status = "rejected"
+                        rec.log(
+                            "decision",
+                            round=rnd,
+                            status="rejected",
+                            reason=f"revision limit reached: {reason}",
+                        )
+                    else:
+                        to_revise.append((rec, reason))
+                else:
+                    rec.status = status
+            self.emit("decide", round=rnd, revise=len(to_revise))
+            pending = []
+            revised = await asyncio.gather(
+                *(self._revise(prompt, rec, why) for rec, why in to_revise)
+            )
+            for (rec, _), ok in zip(to_revise, revised, strict=True):
+                if ok:
+                    pending.append(rec.claim.id)
+                else:
+                    rec.status = "rejected"
+                    rec.log("decision", status="rejected", reason="revision failed")
+        self._propagate(st)
+
+    async def _revise(self, prompt: str, rec: ClaimRecord, problem: str) -> bool:
+        old = rec.claim
+        try:
+            new = await self.r.json(
+                "revision_worker",
+                {
+                    "prompt": wrap_data(prompt),
+                    "claim_json": dumps(claim_view(old)),
+                    "problem": problem,
+                },
+                Claim,
+            )
+        except ProviderError:
+            return False
+        if (
+            new.id != old.id
+            or new.task_id != old.task_id
+            or normalise(new.text) == normalise(old.text)
+        ):
+            rec.log("revision", outcome="invalid", reason="id/task changed or text unchanged")
+            return False
+        new.evidence.depends_on = [
+            d for d in new.evidence.depends_on if d in old.evidence.depends_on
+        ]
+        rec.revisions += 1
+        rec.claim = new
+        rec.versions.append(new.model_copy(deep=True))
+        rec.status = "pending"
+        rec.log("revision", round=rec.revisions, text=new.text)
+        return True
+
+    def _propagate(self, st: TeamState) -> None:
+        """Accepted claims that depend on rejected/assumption claims cannot stay accepted."""
+        changed = True
+        while changed:
+            changed = False
+            for rec in st.records.values():
+                if rec.status != "accepted":
+                    continue
+                weak = [
+                    d
+                    for d in rec.claim.evidence.depends_on
+                    if d not in st.records or st.records[d].status != "accepted"
+                ]
+                if weak:
+                    rec.status = "assumption"
+                    rec.log("decision", status="assumption", reason=f"depends on unverified {weak}")
+                    changed = True
+
+    # ---------------- steps 9-10: closed-book writing and leak check
+
+    async def _write(self, prompt: str, st: TeamState) -> tuple[FinalAnswer, list[dict[str, Any]]]:
+        approved = {cid: r.claim for cid, r in st.records.items() if r.status == "accepted"}
+        assumed = {cid: r.claim for cid, r in st.records.items() if r.status == "assumption"}
+        if not approved and not assumed:
+            return FinalAnswer(answer=[], assumptions_section=[]), []
+        try:
+            fa = await self.r.json(
+                "closed_book_writer",
+                {
+                    "prompt": wrap_data(prompt),
+                    "claims_json": wrap_data(
+                        dumps([{"id": k, "text": c.text} for k, c in approved.items()])
+                    ),
+                    "assumptions_json": wrap_data(
+                        dumps([{"id": k, "text": c.text} for k, c in assumed.items()])
+                    ),
+                },
+                FinalAnswer,
+            )
+        except ProviderError as e:
+            st.warnings.append(f"writer failed, using claim-per-sentence writer: {e}")
+            fa = FinalAnswer(
+                answer=[Sentence(sentence=c.text, claims=[k]) for k, c in approved.items()],
+                assumptions_section=[
+                    Sentence(sentence=c.text, claims=[k]) for k, c in assumed.items()
+                ],
+            )
+        removed: list[dict[str, Any]] = []
+        body: list[Sentence] = []
+        assumptions: list[Sentence] = []
+        for s, section in [(s, "answer") for s in fa.answer] + [
+            (s, "assumptions") for s in fa.assumptions_section
+        ]:
+            cites = [c for c in dict.fromkeys(s.claims) if c in approved or c in assumed]
+            if not cites:
+                removed.append(
+                    {"sentence": s.sentence, "reason": "no valid approved claim citation"}
+                )
+                continue
+            s = Sentence(sentence=s.sentence, claims=cites)
+            if section == "answer" and all(c in approved for c in cites):
+                body.append(s)
+            else:
+                assumptions.append(
+                    s
+                )  # anything resting on an assumption goes to the assumptions section
+        everything = {**approved, **assumed}
+        items = body + assumptions
+        keep = [True] * len(items)
+        for i, s in enumerate(
+            items
+        ):  # deterministic check: every number must come from cited claims
+            cited_nums = set()
+            for c in s.claims:
+                cited_nums |= set(arithmetic.numbers_in(everything[c].text))
+            if set(arithmetic.numbers_in(s.sentence)) - cited_nums:
+                keep[i] = False
+                removed.append(
+                    {"sentence": s.sentence, "reason": "number not present in cited claims"}
+                )
+        if "no_leak_check" not in self.ab and any(keep):
+            payload = [
+                {
+                    "index": i,
+                    "sentence": s.sentence,
+                    "claims": [
+                        ("ASSUMPTION: " if c in assumed else "") + everything[c].text
+                        for c in s.claims
+                    ],
+                }
+                for i, s in enumerate(items)
+                if keep[i]
+            ]
+            try:
+                rep = await self.r.json(
+                    "leak_checker", {"items_json": wrap_data(dumps(payload))}, LeakReport
+                )
+                verdicts = {r.index: r for r in rep.results}
+                for p in payload:
+                    r = verdicts.get(p["index"])
+                    if r is None or not r.supported:  # only explicitly supported sentences survive
+                        keep[p["index"]] = False
+                        removed.append(
+                            {"sentence": p["sentence"], "reason": r.reason if r else "not checked"}
+                        )
+            except ProviderError as e:  # unchecked sentences never survive
+                st.warnings.append(f"leak checker failed; all sentences withheld: {e}")
+                for p in payload:
+                    keep[p["index"]] = False
+                    removed.append({"sentence": p["sentence"], "reason": "leak check unavailable"})
+        final = FinalAnswer(
+            answer=[s for i, s in enumerate(body) if keep[i]],
+            assumptions_section=[s for j, s in enumerate(assumptions) if keep[len(body) + j]],
+        )
+        self.emit(
+            "write",
+            sentences=len(final.answer),
+            assumptions=len(final.assumptions_section),
+            removed=len(removed),
+        )
+        return final, removed
+
+    # ---------------- output
+
+    def _usage(self) -> dict[str, Any]:
+        u = self.r.usage.model_dump()
+        u["model"] = self.r.cfg.model
+        u["estimated_cost_usd"] = self.r.cost_usd()
+        return u
+
+    def _trail(self, st: TeamState) -> dict[str, Any]:
+        trail = [
+            {
+                "id": cid,
+                "origin": r.origin,
+                "status": r.status,
+                "revisions": r.revisions,
+                "claim": r.claim.model_dump(),
+                "versions": [v.model_dump() for v in r.versions],
+                "events": r.events,
+            }
+            for cid, r in st.records.items()
+        ]
+        rejected = [
+            {
+                "id": cid,
+                "text": r.versions[0].text,
+                "reason": next(
+                    (e.get("reason") for e in reversed(r.events) if e.get("status") == "rejected"),
+                    None,
+                ),
+            }
+            for cid, r in st.records.items()
+            if r.origin == "baseline" and r.status == "rejected"
+        ] + [
+            {
+                "id": cid,
+                "text": r.versions[0].text,
+                "reason": f"original rejected; replaced by revised claim ({r.status})",
+                "revised_text": r.claim.text,
+            }
+            for cid, r in st.records.items()
+            if r.origin == "baseline" and r.status != "rejected" and r.revisions
+        ]
+        return {
+            "claim_trail": trail,
+            "rejected_baseline_claims": rejected,
+            "open_gaps": [g.model_dump() for g in st.open_gaps],
+            "gaps": [g.model_dump() for g in st.gaps],
+            "messages": [m.model_dump(by_alias=True) for m in st.messages],
+            "decisions": st.decisions,
+            "conflicts": st.conflicts,
+            "warnings": st.warnings,
+        }
+
+
+def render_text(final: FinalAnswer) -> str:
+    text = " ".join(f"{s.sentence} [{', '.join(s.claims)}]" for s in final.answer)
+    if final.assumptions_section:
+        text += "\n\nAssumptions:\n" + "\n".join(
+            f"- {s.sentence} [{', '.join(s.claims)}]" for s in final.assumptions_section
+        )
+    return text or "No claims survived verification; see claim_trail and rejected_baseline_claims."
