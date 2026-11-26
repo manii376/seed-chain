@@ -114,10 +114,14 @@ def repair_claim(item: Any) -> tuple[Any, list[str]]:
         notes.append("expression removed from non-calculation evidence")
     elif isinstance(expr, str) and expr.strip() and not arithmetic.valid_expression(expr):
         ev["expression"] = None
-        notes.append(f"invalid expression {expr[:60]!r} removed; numeric check skipped")
-    if item.get("kind") == "assumption" and ev.get("type") != "assumption":
-        ev["type"], ev["expression"] = "assumption", None
-        notes.append("kind assumption: evidence type set to assumption")
+        notes.append(f"invalid expression {expr[:60]!r} removed; numeric check will fail")
+    if item.get("kind") == "assumption" and ev.get("type") not in ("assumption", None):
+        # evidence decides the epistemic status; kind only describes the statement
+        item["kind"] = "number" if re.search(r"\d", str(item.get("text", ""))) else "fact"
+        notes.append(
+            f"kind assumption with {ev.get('type')} evidence: kind set to {item['kind']} "
+            "(evidence kept; any downgrade is decided by verification)"
+        )
     if ev.get("type") == "calculation" and item.get("kind") in (
         "fact",
         "decision",
@@ -275,7 +279,10 @@ def decide(
         return "accepted", "independent answer agrees"
     if claim.evidence.type == "given" and basis == "given":
         return "accepted", "given information, independently located"
-    return "assumption", "could not be independently verified"
+    return (
+        "assumption",
+        f"downgraded to labelled assumption: {claim.evidence.type} claim not independently confirmed",
+    )
 
 
 # ---------------------------------------------------------------- pipeline
@@ -710,12 +717,22 @@ class Pipeline:
         blind_nums = arithmetic.numbers_in(v.answer)
         bare_number = re.fullmatch(r"\s*-?[\d,]*\.?\d+\s*%?\s*", v.answer) is not None
         # H2: only a bare number (no unit) may override the comparer; units stay the comparer's job
-        if q.answer_type == "number" and not weak and bare_number and len(blind_nums) == 1:
-            exclude = set(arithmetic.numbers_in(q.question)) - {blind_nums[0]}
-            py = "agree" if arithmetic.matches_claim(blind_nums[0], c.text, exclude) else "disagree"
-            if py != cmp.verdict:
-                cmp.reason = f"Python numeric comparison overrides comparer ({cmp.verdict})."
-                cmp.verdict = py
+        if (
+            q.answer_type == "number"
+            and not weak
+            and bare_number
+            and len(blind_nums) == 1
+            and cmp.verdict == "agree"
+        ):
+            # Veto only: a bare number cannot carry the unit the question may ask for, so Python
+            # may refuse an "agree" whose number matches nothing in the claim, but never turns the
+            # comparer's unit-aware "disagree" into an acceptance.
+            n = blind_nums[0]
+            candidates = [n, n / 100] if "%" in v.answer else [n]
+            exclude = set(arithmetic.numbers_in(q.question)) - {n}
+            if not any(arithmetic.matches_claim(x, c.text, exclude) for x in candidates):
+                cmp.reason = "Python numeric comparison: independent value differs from the claim."
+                cmp.verdict = "disagree"
         rec.log(
             "verify",
             question=q.model_dump(),

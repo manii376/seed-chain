@@ -46,3 +46,28 @@ The `security-auditor` ran an independent read-only pass over the schema-update 
 | L4 | low | Prompt/Python mismatches (revision "keep unchanged", comparer at medium confidence, specialist example) | Prompts aligned. **Fixed** |
 
 The test-engineer also found three bugs: the contract accepted `//`, the percent-input leak false positive, and verb-form restatements ("wrote" → "write"). All three are fixed, the last via a yes/no named-entity rule.
+
+## Pre-merge review of PR #1
+
+Independent pre-merge pass over the full PR diff.
+
+**Unresolved findings:**
+- **Introduced by this PR's feature area:** schema-update **M4** (medium) is the only one. A same-model `knowledge` answer at high confidence can confirm the model's own hallucination. It is mitigated but not solved.
+  - Before this PR, a `reasoning`-basis (general knowledge) agreement at **any** confidence was accepted. The PR now requires high confidence for `knowledge`, so the risk is smaller than on `main`.
+  - Real independence needs a different verifier model or enabled search.
+- **Older, unchanged by this PR:**
+  - L5: response body size.
+  - L7 and schema L1: the lexical leak detector misses paraphrases and number words.
+  - L9: CI actions are pinned by tag, not SHA.
+  - L10: orphaned sibling calls.
+  - M3, M5, L4 and L8 are documented deployment limits.
+
+**Fixed during this review:**
+
+| Issue | Fix |
+|---|---|
+| `repair_claim` converted `kind=assumption` + `knowledge` evidence into evidence `assumption`: a logged, but **implicit**, knowledge→assumption downgrade | Repair now fixes the kind (`fact`/`number`) and keeps the evidence. Downgrades happen only in `decide()`, with the reason "downgraded to labelled assumption: … not independently confirmed" |
+| The numeric override could upgrade a comparer `disagree` to `agree` on a bare number, which is unit-unsafe when the question asks for a different unit than the claim | Python can now only **veto** an `agree` (agree → disagree), never upgrade one |
+| Percent answers ("15%") were compared without scaling | Veto comparison is now percent-aware |
+| The repair note said "numeric check skipped", but the check now fails | Note corrected |
+| `"Unknown."` with a trailing period failed the unknown-consistency validator | Trailing period accepted |

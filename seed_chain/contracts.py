@@ -133,7 +133,7 @@ class BlindVerification(Contract):
 
     @model_validator(mode="after")
     def _unknown_is_consistent(self) -> BlindVerification:
-        unknown = self.answer.strip().lower() == "unknown"
+        unknown = self.answer.strip().strip(".").lower() == "unknown"
         if (unknown or self.basis == "unknown") and not (
             unknown and self.basis == "unknown" and self.confidence == "low"
         ):

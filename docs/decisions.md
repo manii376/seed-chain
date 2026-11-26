@@ -36,7 +36,10 @@ was silent:
 - **Repair before validation** (`repair_claim`, after the architecture review): small models often
   write `"120 * 15%"` or tag a calculation as a fact. Dropping the whole claim loses correct text,
   so Python applies a fixed set of logged corrections and the strict contract stays the final gate.
-  A removed expression only disables the numeric check; it never accepts anything by itself.
+  A removed expression makes a calculation claim *fail* the numeric check (→ revision); it never
+  accepts anything. Repair never weakens evidence: `kind=assumption` with knowledge (or stronger)
+  evidence gets kind `fact`/`number` and keeps its evidence; turning a knowledge claim into an
+  assumption is only ever an explicit, logged decision (pre-merge review).
 - **List wrappers** `{"claims": [...]}` for claim_extractor, specialist_worker (+ `gaps`,
   `messages`) and revision_worker. Extractor/specialist items are validated one by one (a bad item is
   dropped with a warning); the revision wrapper must hold exactly one claim, whose `id`/`task_id`
@@ -47,7 +50,8 @@ was silent:
   sites removed).
 - **Verification**: unknown or low-confidence blind answers are `unverifiable`; a `knowledge`-basis
   answer confirms only at `high` confidence (same-model memory checking itself is weak evidence);
-  Python's numeric comparison overrides the comparer only when the answer is sufficient.
+  Python's numeric comparison can only veto an `agree` (bare-number answers, percent-aware); it
+  never upgrades a disagreement, because a bare number carries no unit (pre-merge review).
 - **Unverified knowledge claims** end as labelled assumptions in the final answer. This is the
   pipeline's decision step ("downgraded to an explicitly labelled assumption"), not the extractor
   mislabelling them; their evidence type stays `knowledge` in the trail.

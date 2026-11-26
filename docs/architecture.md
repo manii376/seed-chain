@@ -66,16 +66,23 @@ requires `evidence.type=assumption` (both enforced by the CLAIM validator). Blin
 `"unknown"`, basis `unknown`, confidence `low` (validator).
 
 `pipeline.repair_claim` fixes the common small-model slips before strict validation and logs every
-change (invalid/misplaced expression → `null`, so the numeric check is skipped; `kind=assumption`
-with other evidence → evidence `assumption`; calculation with a non-number kind → `number`).
+change in the job warnings and the claim's `repair` event:
+- invalid or misplaced expression → `null` (a calculation claim without an expression then
+  **fails** the numeric check and goes to revision);
+- `kind=assumption` with non-assumption evidence → kind `fact`/`number`, evidence kept. Repair never
+  turns a knowledge claim into an assumption; a downgrade only happens as an explicit decision
+  ("downgraded to labelled assumption: … not independently confirmed");
+- calculation with a non-number kind → `number`.
 
 ### Verification post-processing (`pipeline._verify`, Python, in order)
 
 1. Comparer verdict from the LLM.
 2. Blind basis `unknown` or confidence `low` → `unverifiable` (insufficient either way).
 3. Blind basis `knowledge` below `high` confidence cannot confirm → `unverifiable`.
-4. `answer_type=number` with one number in the blind answer → Python compares it to the claim and
-   overrides the comparer (only if not already `unverifiable`).
+4. `answer_type=number`, a sufficient answer that is a *bare* number (no unit) and comparer `agree`
+   → Python checks the number (percent-aware) against the claim and **vetoes** to `disagree` if it
+   matches nothing. Python never upgrades `disagree` to `agree`: a bare number carries no unit, so
+   unit conversion stays with the comparer.
 
 ### Claim decision rules (`pipeline.decide`, ordered first match)
 

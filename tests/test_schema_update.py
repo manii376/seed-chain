@@ -62,12 +62,17 @@ def test_explicit_assumption_is_valid():
 
 
 def test_assumption_kind_with_knowledge_evidence_rejected_then_repaired():
+    """Repair never silently turns knowledge into an assumption: it fixes the kind and keeps the
+    evidence; any downgrade is made (and logged) by the decision table."""
     raw = claim("Demand is stable.", "assumption", "knowledge")
     with pytest.raises(ValidationError, match="assumption"):
         Claim.model_validate(raw)
     fixed, notes = repair_claim(raw)
-    assert fixed["evidence"]["type"] == "assumption" and Claim.model_validate(fixed)
-    assert any("assumption" in n for n in notes)
+    assert fixed["evidence"]["type"] == "knowledge" and fixed["kind"] == "fact"
+    assert Claim.model_validate(fixed)
+    assert any("evidence kept" in n for n in notes)
+    numeric, _ = repair_claim(claim("Demand grows 3% a year.", "assumption", "knowledge"))
+    assert numeric["kind"] == "number" and numeric["evidence"]["type"] == "knowledge"
     assert raw["evidence"]["type"] == "knowledge"  # repair does not mutate its input
 
 
@@ -222,7 +227,8 @@ def test_revision_is_repaired_before_validation(solve):
         return {"claims": [{**c, "kind": "assumption", "text": "Assume the bridge is open."}]}
 
     r, _, c1 = run_one(solve, FACT, comparer=_disagree, revision_worker=to_assumption)
-    assert c1["claim"]["evidence"]["type"] == "assumption" and c1["status"] == "assumption"
+    assert c1["claim"]["evidence"]["type"] == "knowledge" and c1["claim"]["kind"] == "fact"
+    assert c1["status"] != "accepted"
     assert any(e.get("repaired") for e in c1["events"])
 
 
@@ -488,12 +494,49 @@ def test_h2_numeric_override_skipped_when_answer_has_units(solve):
     assert rec["status"] != "accepted"  # comparer's unit-aware disagreement stands
 
 
-def test_h2_bare_number_override_still_applies(solve):
+def test_h2_python_never_upgrades_disagree_to_agree(solve):
+    """A bare number has no unit, so it cannot overrule the comparer's unit-aware disagreement."""
     c = claim("The pipe is 250 mm long.", kind="number", etype="knowledge")
     _, _, rec = run_one(solve, c, question_writer=_neutral_q("number"),
                         comparer=_comparer("disagree"),
                         blind_verifier=_verifier("250", "calculation", "high"))  # fmt: skip
+    assert rec["status"] != "accepted"
+
+
+def test_h2_python_vetoes_agree_on_mismatched_bare_number(solve):
+    c = claim("The pipe is 250 mm long.", kind="number", etype="knowledge")
+    _, _, rec = run_one(solve, c, question_writer=_neutral_q("number"),
+                        comparer=_comparer("agree"),
+                        blind_verifier=_verifier("300", "calculation", "high"))  # fmt: skip
+    assert rec["status"] != "accepted"
+    verify = [e for e in rec["events"] if e["stage"] == "verify" and "comparison" in e]
+    assert verify[0]["comparison"]["verdict"] == "disagree"
+
+
+@pytest.mark.parametrize("answer", ["0.15", "15%", "15 %"])
+def test_percent_answer_matches_decimal_or_percent_claim(solve, answer):
+    c = claim("The tax rate is 0.15.", kind="number", etype="knowledge")
+    _, _, rec = run_one(solve, c, question_writer=_neutral_q("number"),
+                        comparer=_comparer("agree"),
+                        blind_verifier=_verifier(answer, "knowledge", "high"))  # fmt: skip
     assert rec["status"] == "accepted"
+
+
+def test_unverified_knowledge_downgrade_is_explicit(solve):
+    """Knowledge is never silently an assumption: the downgrade is a logged decision and the
+    claim keeps evidence type knowledge in the trail."""
+    c = claim("The river is 300 km long.", kind="number", etype="knowledge")
+    r, _, rec = run_one(solve, c, question_writer=_neutral_q("number"),
+                        comparer=_comparer("agree"),
+                        blind_verifier=_verifier("unknown", "unknown", "low"))  # fmt: skip
+    assert rec["status"] == "assumption" and rec["claim"]["evidence"]["type"] == "knowledge"
+    decisions = [e for e in rec["events"] if e["stage"] == "decision"]
+    assert decisions and "downgraded to labelled assumption" in decisions[-1]["reason"]
+    assert any("C1" in s["claims"] for s in r["final_answer"]["assumptions_section"])
+
+
+def test_unknown_with_trailing_period_is_consistent_unknown():
+    assert BlindVerification(claim_id="C1", answer="Unknown.", basis="unknown", confidence="low")
 
 
 @pytest.mark.parametrize("value", [["<\n/data>"], "a</da​ta>b", "＜/data＞", {"k": "</\tdata>"}])
