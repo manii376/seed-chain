@@ -14,6 +14,7 @@ Status labels used below:
 | Label | Meaning |
 |---|---|
 | Implemented and tested locally | Code exists and automated tests with the mock provider pass on this machine. |
+| Implemented and tested in CI | Verified by the GitHub Actions run on PR #4 (Ubuntu, mock provider), not on this machine. |
 | Implemented but not tested | Code or configuration exists; nothing here has executed it. |
 | Not implemented | No code or configuration exists. |
 | Requires external configuration | Needs an account, a host or a setting outside this repository. |
@@ -22,9 +23,9 @@ Status labels used below:
 
 | # | Area | Status |
 |---|---|---|
-| 1 | Docker deployment | Implemented but not tested (no local build: the Docker daemon is not running; a CI job builds and smoke-tests the image) |
+| 1 | Docker deployment | Implemented and tested in CI (built, smoke-tested, restarted and stopped on GitHub Actions; not built on this machine, where the Docker daemon is off) |
 | 2 | MCP SDK pinning (`mcp==2.3.0`) | Implemented and tested locally |
-| 3 | Streamable HTTP integration tests | Implemented and tested locally (the 0.0.0.0 bind case runs only in CI) |
+| 3 | Streamable HTTP integration tests | Implemented and tested locally; the 0.0.0.0 bind case tested in CI |
 | 4 | Host-header behaviour (421) | Implemented and tested locally |
 | 5 | Job lifecycle with `queued` and `interrupted` | Implemented and tested locally |
 | 6 | Partial traces through MCP | Implemented and tested locally |
@@ -34,15 +35,22 @@ Status labels used below:
 | 10 | Trace size measurement and paging | Implemented and tested locally (mock workloads only) |
 | 11 | Security findings | 4 medium and 6 low found by the review; fixed or documented below |
 | 12 | README and security-model updates | Done |
-| 13 | Tests and CI | 431 passed, 2 skipped locally; CI on GitHub: see section 13 |
+| 13 | Tests and CI | 431 passed, 2 skipped locally; CI on PR #4: both jobs passed |
 | 14 | Remaining deployment dependencies | Requires external configuration |
-| 15 | Branch and pull request | See section 15 |
+| 15 | Branch and pull request | `mcp-deployability`, PR #4 (open, not merged) |
 
 ## 1. Docker deployment
 
-**Status: Implemented but not tested.** The Docker CLI is installed, but its daemon is not running,
-and it was not started (high memory use on this machine). The image has not been built locally.
-The CI `container` job builds it and tests it on every pull request.
+**Status: Implemented and tested in CI.** The Docker CLI is installed here, but its daemon is not
+running, and it was not started (high memory use on this machine), so the image has not been built
+locally. On PR #4 the CI `container` job (run 46025495425, commit `ccf85f6`) did the following:
+- built the image;
+- ran it with the mock provider and a named volume;
+- passed `mcp_smoke.py --solve` (baseline and solve job ids returned in 0.05 s and 0.01 s, both
+  completed);
+- confirmed UID 10001 and that `/app` has no `.env`, `tests` or `docs`;
+- returned a completed job after `docker restart`;
+- saw `docker stop` exit with code 0.
 
 - `Dockerfile`:
   - **Base image:** `python:3.12.16-slim-trixie`, pinned by digest `sha256:191083cd…`. The
@@ -370,7 +378,10 @@ bug the tests found (the `truncated` notice could push a view past its limit) wa
   5. checks that a completed job survives a container restart;
   6. checks that `docker stop` exits 0.
 
-**CI result on GitHub:** recorded below after the pull request run.
+**CI result on GitHub** (PR #4, run 46025495425, commit `ccf85f6`): both jobs passed.
+- `test`: ruff clean; unit tests 415 passed, 1 skipped (the optional Docker build test); the
+  "MCP Streamable HTTP integration tests" step 17 passed, including the real 0.0.0.0 bind test.
+- `container`: passed every step in section 1.
 
 ## 14. Remaining deployment dependencies
 
@@ -398,4 +409,4 @@ All of these require external configuration:
 ## 15. GitHub branch and pull request
 
 - Branch: `mcp-deployability` (from `main` at `71ed036`).
-- Pull request: recorded below after it is opened. It is not merged.
+- Pull request: https://github.com/manii376/seed-chain/pull/4 (open, not merged).
