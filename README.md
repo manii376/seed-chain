@@ -161,8 +161,22 @@ so it leaves `running` with a stale `metadata.progress.updated_at`. Only `comple
 full results. Finished arms of an unfinished item are kept in `metadata.progress.current_item`.
 To continue a stopped run without repeating finished calls, use
 `seed-chain-eval <same options> --resume results/<file>.json`. This writes a new file and refuses
-if the seed, prompts, arms or judge differ. **No benchmark results are
-published in this repo yet**: none have been run against a real model.
+if the seed, prompts, arms or judge differ.
+
+Each team row also keeps the full trace in `arms.team.trace`: plan, raw stage outputs, claim trail
+with verification events, consistency rounds, writer output, leak-check verdicts and removed
+sentences. `trace.stages` gives every stage a status: `completed`, `partial`, `failed`, `skipped`,
+`not_executed` or `incomplete`. Every row has `call_log`, one record per provider call with agent,
+attempt, outcome, latency, reported tokens, `finish_reason` and `reasoning_chars`, and `per_agent`
+totals.
+
+Unavailable measurements are `null` and left out of means; they are never 0. That covers a failed
+judge, a failed stage and missing token usage. Judges carry a `status`, and a failed pairwise
+judge is neither a tie nor a loss. While an arm runs, `metadata.progress.running_arm` records each
+finished call, so a hard kill shows how far it got.
+
+**No benchmark results are published in this repo.** The one real-model smoke test (qwen3:4b, one
+item) is described in `docs/REAL_MODEL_SMOKE_TEST.md`; it is not a benchmark.
 
 ## Environment variables
 
@@ -186,7 +200,7 @@ See [.env.example](.env.example) for the full annotated list. The main ones:
 
 ## Known limitations
 
-- No benchmark results yet. Whether the team beats the baseline is **unmeasured**.
+- No benchmark results yet (one smoke-test item only). Whether the team beats the baseline is **unmeasured**.
 - The prompts have only been run against the mock provider. Small-model JSON reliability is
   untested. Invalid JSON is retried (bounded), then the item is dropped or the run falls back.
 - Numeric checking only covers claims with `evidence.type = calculation` and an expression. A match

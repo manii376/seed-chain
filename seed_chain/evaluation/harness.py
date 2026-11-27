@@ -26,13 +26,20 @@ from seed_chain.contracts import LeakReport
 from seed_chain.models import PairwiseVerdict
 from seed_chain.pipeline import ABLATIONS, Pipeline
 from seed_chain.prompts import wrap_data
-from seed_chain.provider import Provider, Runner, make_provider
+from seed_chain.provider import CallHook, Provider, Runner, make_provider
 from seed_chain.search import NullSearch, SearchTool, make_search
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_PROMPTS = ROOT / "benchmarks" / "prompts.jsonl"
 BASELINE = "baseline"
 TEAM = "team"
+CALL_SAVE_INTERVAL_S = 1.0  # min gap between per-call checkpoint writes (arm-level writes: always)
+USAGE_NOTES = (
+    "Token counts are as reported by the provider (null where it reported none; sums are then "
+    "lower bounds and tokens_complete is false). Thinking models served by Ollama include their "
+    "thinking in completion_tokens and do not report reasoning tokens separately "
+    "(reasoning_tokens null); reasoning_chars is the size of the separate thinking text."
+)
 UNCERTAINTY = re.compile(
     r"assum|unknown|not (?:specified|stated|given|provided|known)|depends on|missing|"
     r"(?:did not|didn't|don't|do not) (?:say|mention|specify|know)|not enough information|"
@@ -83,8 +90,17 @@ def team_sentences(result: dict[str, Any]) -> list[str]:
     return [s["sentence"] for s in fa["answer"] + fa["assumptions_section"]]
 
 
+def _stage_measured(stages: dict[str, Any], name: str, skipped_ok: bool = False) -> bool:
+    """Whether a metric derived from this stage is a measurement (results without stages: yes)."""
+    if not stages:
+        return True
+    ok = {"completed", "partial"} | ({"skipped"} if skipped_ok else set())
+    return stages.get(name, {}).get("status") in ok
+
+
 def team_metrics(result: dict[str, Any]) -> dict[str, Any]:
     trail = {c["id"]: c for c in result.get("claim_trail", [])}
+    stages = result.get("stages") or {}
     ok = {cid for cid, c in trail.items() if c["status"] in ("accepted", "assumption")}
     fa = result.get("final_answer")
     sents = (fa["answer"] + fa["assumptions_section"]) if fa else []
@@ -95,17 +111,37 @@ def team_metrics(result: dict[str, Any]) -> dict[str, Any]:
             if sents
             else None
         ),
-        "contradictions_found": len(result.get("conflicts", [])),
+        # None, not 0, when the stage that would have found them did not run successfully
+        "contradictions_found": (
+            len(result.get("conflicts", []))
+            if _stage_measured(stages, "consistency", skipped_ok=True)
+            else None
+        ),
         "revised_claims": len(revised),
         "revision_effectiveness": (
             sum(c["status"] == "accepted" for c in revised) / len(revised) if revised else None
         ),
-        "baseline_claims_rejected": sum(
-            1 for c in trail.values() if c["origin"] == "baseline" and c["status"] == "rejected"
+        "baseline_claims_rejected": (
+            sum(
+                1 for c in trail.values() if c["origin"] == "baseline" and c["status"] == "rejected"
+            )
+            # needs claims (extract) and decisions on them (verification ran, or was ablated)
+            if _stage_measured(stages, "extract")
+            and _stage_measured(stages, "verification", skipped_ok=True)
+            else None
         ),
+        "claims": {
+            s: sum(c["status"] == s for c in trail.values())
+            for s in ("accepted", "assumption", "rejected", "pending")
+        },
+        "removed_sentences": len(result.get("removed_sentences", [])),
         "fallback_used": result.get("fallback") is not None,
         "fallback_reason": (result.get("fallback") or {}).get("reason"),
         "open_gaps": len(result.get("open_gaps", [])),
+        "stage_status": {k: v.get("status") for k, v in stages.items()},
+        "degraded_stages": [
+            k for k, v in stages.items() if v.get("status") in ("failed", "partial", "incomplete")
+        ],
     }
 
 
@@ -275,27 +311,42 @@ class Arm:
         self.ablations = ablations
         self.provider: Provider = make_provider(cfg, settings.max_retries)
 
-    def runner(self) -> Runner:  # fresh per item so usage is per run
+    def runner(self, on_call: CallHook | None = None) -> Runner:  # fresh per item: per-run usage
         s = self.settings
-        return Runner(self.provider, self.cfg, s.max_calls_per_job, s.max_retries, s.concurrency)
+        return Runner(
+            self.provider, self.cfg, s.max_calls_per_job, s.max_retries, s.concurrency, on_call
+        )
 
 
 async def judge_unsupported(
-    judge: Arm, item: dict[str, Any], sentences: list[str]
-) -> tuple[dict[str, Any], Runner]:
-    r = judge.runner()
-    if not sentences:
-        return {"sentences": 0, "unsupported": 0, "unsupported_rate": None, "details": []}, r
+    judge: Arm, item: dict[str, Any], sentences: list[str], on_call: CallHook | None = None
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Unsupported-sentence judgment and the judge's usage (kept on failure too).
+
+    status: completed | partial (some sentences got no verdict) | failed (no usable verdict:
+    `unsupported` and `unsupported_rate` are None, never 0)."""
+    r = judge.runner(on_call)
+    out: dict[str, Any] = {"status": "completed", "sentences": len(sentences), "judged": 0,
+                           "unsupported": 0, "unsupported_rate": None, "details": [],
+                           "error": None, "attempts": 0}  # fmt: skip
+    if not sentences:  # nothing to judge: zero of zero is a real zero (rate undefined)
+        return out, r.usage.report()
     payload = [{"index": i, "sentence": s} for i, s in enumerate(sentences)]
-    rep = await r.json(
-        "unsupported_claim_judge",
-        {
-            "prompt": wrap_data(item["prompt"]),
-            "sentences_json": payload,
-            "reference": wrap_data(item.get("reference", "")),
-        },
-        LeakReport,
-    )
+    try:
+        rep = await r.json(
+            "unsupported_claim_judge",
+            {
+                "prompt": wrap_data(item["prompt"]),
+                "sentences_json": payload,
+                "reference": wrap_data(item.get("reference", "")),
+            },
+            LeakReport,
+        )
+    except Exception as e:  # noqa: BLE001 - a failed judge is recorded, never fatal
+        out.update(status="failed", unsupported=None, error=f"{type(e).__name__}: {e}")
+        out["attempts"] = r.usage.calls
+        return out, r.usage.report()
+    out["attempts"] = r.usage.calls
     by_idx = {x.index: x for x in rep.results}
     bad = [
         {"index": i, "sentence": s, "reason": by_idx[i].reason}
@@ -303,39 +354,67 @@ async def judge_unsupported(
         if i in by_idx and not by_idx[i].supported
     ]
     judged = sum(1 for i in range(len(sentences)) if i in by_idx)
-    return {
-        "sentences": len(sentences),
-        "judged": judged,
-        "unsupported": len(bad),
-        "unsupported_rate": len(bad) / judged if judged else None,
-        "details": bad,
-    }, r
+    if not judged:
+        out.update(status="failed", unsupported=None, error="no verdict for any sentence index")
+    else:
+        out.update(
+            status="completed" if judged == len(sentences) else "partial",
+            judged=judged,
+            unsupported=len(bad),
+            unsupported_rate=len(bad) / judged,
+            details=bad,
+        )
+    return out, r.usage.report()
 
 
 def usage_row(result: dict[str, Any]) -> dict[str, Any]:
     u = result["usage"]
+    complete = not u.get("calls_without_usage")
     return {
         "latency_s": result["latency_s"],
         "model_calls": u["calls"],
         "prompt_tokens": u["prompt_tokens"],
         "completion_tokens": u["completion_tokens"],
         "total_tokens": u["prompt_tokens"] + u["completion_tokens"],
-        "estimated_cost_usd": u["estimated_cost_usd"],
+        "tokens_complete": complete,  # False: some calls reported no usage; sums are lower bounds
+        "estimated_cost_usd": u["estimated_cost_usd"] if complete else None,
+        "failed_model_calls": u.get("failed_calls", 0),
+        "calls_without_usage": u.get("calls_without_usage", 0),
         "calls_by_agent": u["by_agent"],
+        "per_agent": u.get("per_agent", {}),
+        "call_log": u.get("call_log", []),
     }
 
 
-async def run_arm(arm: Arm, judge: Arm, item: dict[str, Any], search: SearchTool) -> dict[str, Any]:
+def _not_run(reason: str) -> dict[str, Any]:
+    return {"status": "not_run", "sentences": None, "judged": 0, "unsupported": None,
+            "unsupported_rate": None, "details": [], "error": reason, "attempts": 0}  # fmt: skip
+
+
+async def run_arm(
+    arm: Arm,
+    judge: Arm,
+    item: dict[str, Any],
+    search: SearchTool,
+    *,
+    on_call: CallHook | None = None,
+) -> dict[str, Any]:
     row: dict[str, Any] = {"arm": arm.name, "model": arm.cfg.model, "error": None}
+    p = Pipeline(arm.runner(on_call), arm.settings, search, ablations=arm.ablations)
+    t0 = time.perf_counter()
     try:
-        p = Pipeline(arm.runner(), arm.settings, search, ablations=arm.ablations)
         if arm.name == BASELINE:
             res = await p.baseline(item["prompt"])
             text, sentences = res["answer"], split_sentences(res["answer"])
+            row["trace"] = {
+                "mode": "baseline",
+                "stages": {"generalist_answer": {"status": "completed"}},
+            }
         else:
             res = await p.solve(item["prompt"])
             text, sentences = team_answer_text(res), team_sentences(res)
             row["team"] = team_metrics(res)
+            row["trace"] = {k: v for k, v in res.items() if k not in ("usage", "latency_s")}
         row.update(usage_row(res))
         row["answer"] = text
         row["key_point_coverage_heuristic"] = key_point_coverage(text, item.get("key_points", []))
@@ -344,28 +423,43 @@ async def run_arm(arm: Arm, judge: Arm, item: dict[str, Any], search: SearchTool
         )
     except Exception as e:  # noqa: BLE001 - per-item errors are recorded, never fatal
         row["error"] = f"{type(e).__name__}: {e}"
+        # the calls made before the failure were spent: keep their usage and what was recorded
+        row.update(usage_row({"usage": p.usage_report(),
+                              "latency_s": round(time.perf_counter() - t0, 3)}))  # fmt: skip
+        row["trace"] = (
+            {"mode": "baseline",
+             "stages": {"generalist_answer": {"status": "failed", "error": row["error"]}}}
+            if arm.name == BASELINE
+            else p.partial_trace(row["error"])
+        )  # fmt: skip
+        row["unsupported"] = _not_run("arm failed")
         return row
-    try:
-        row["unsupported"], jr = await judge_unsupported(judge, item, sentences)
-        row["judge_usage"] = jr.usage.model_dump()
-    except Exception as e:  # noqa: BLE001
-        row["unsupported"] = {"error": f"{type(e).__name__}: {e}"}
+    row["unsupported"], row["judge_usage"] = await judge_unsupported(
+        judge, item, sentences, on_call
+    )
     return row
 
 
 async def pairwise(
-    judge: Arm, item: dict[str, Any], base: dict[str, Any], team: dict[str, Any], rng: random.Random
+    judge: Arm,
+    item: dict[str, Any],
+    base: dict[str, Any],
+    team: dict[str, Any],
+    rng: random.Random,
+    *,
+    on_call: CallHook | None = None,
 ) -> dict[str, Any]:
+    """status: completed | failed (judge error: no winner, never a tie) | not_run (an arm failed)."""
     pos = order_pair(
         rng, base["arm"], team["arm"]
     )  # drawn even on error: keeps the RNG stream stable
     out: dict[str, Any] = {"baseline_arm": base["arm"], "team_arm": team["arm"], "positions": pos}
     if base.get("error") or team.get("error"):
-        out["error"] = "arm failed; not judged"
+        out.update(status="not_run", error="arm failed; not judged")
         return out
     answers = {base["arm"]: base["answer"], team["arm"]: team["answer"]}
+    r = judge.runner(on_call)
     try:
-        r = judge.runner()
         v = await r.json(
             "pairwise_judge",
             {
@@ -377,13 +471,16 @@ async def pairwise(
             PairwiseVerdict,
         )
     except Exception as e:  # noqa: BLE001
-        out["error"] = f"{type(e).__name__}: {e}"
+        out.update(status="failed", error=f"{type(e).__name__}: {e}", attempts=r.usage.calls,
+                   judge_usage=r.usage.report())  # fmt: skip
         return out
     out.update(
+        status="completed",
         winner_position=v.winner,
         winner_arm=map_winner(v.winner, pos),
         reason=v.reason,
-        judge_usage=r.usage.model_dump(),
+        attempts=r.usage.calls,
+        judge_usage=r.usage.report(),
     )
     return out
 
@@ -393,34 +490,71 @@ def _mean(xs: list[Any]) -> float | None:
     return round(mean(vals), 4) if vals else None
 
 
+def _judgment_status(u: Any) -> str:
+    """Status of an unsupported-claim judgment, inferring it for rows written before statuses."""
+    if not isinstance(u, dict) or not u:
+        return "not_run"
+    return u.get("status") or ("failed" if "error" in u else "completed")
+
+
+def _pairwise_status(p: dict[str, Any]) -> str:
+    if "status" in p:
+        return p["status"]
+    if "winner_arm" in p:
+        return "completed"
+    return "not_run" if p.get("error") == "arm failed; not judged" else "failed"
+
+
 def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any]:
+    """Over completed items only. Unavailable measurements (failed arm, failed judge, missing
+    token usage) are excluded from means and totals and counted separately, never read as 0."""
     arms: dict[str, Any] = {}
     for name in arm_names:
-        ok = [r["arms"][name] for r in rows if not r["arms"][name].get("error")]
+        every = [r["arms"][name] for r in rows]
+        ok = [a for a in every if not a.get("error")]
+        failed_arms = [a for a in every if a.get("error")]
+        tok = [a for a in ok if a.get("tokens_complete", True)]
         unc = [a["uncertainty_handled_heuristic"] for a in ok]
         unc = [u for u in unc if u is not None]
+        judgments = [a.get("unsupported") for a in ok]
+        jstatus = [_judgment_status(u) for u in judgments]
+        measured = [
+            u for u, s in zip(judgments, jstatus, strict=True) if s in ("completed", "partial")
+        ]
         s: dict[str, Any] = {
             "items_ok": len(ok),
-            "items_error": len(rows) - len(ok),
+            "items_error": len(failed_arms),
+            "mean_latency_s": _mean([a.get("latency_s") for a in ok]),
+            "mean_model_calls": _mean([a.get("model_calls") for a in ok]),
             **{
-                f"mean_{k}": _mean([a.get(k) for a in ok])
+                f"mean_{k}": _mean([a.get(k) for a in tok])
                 for k in (
-                    "latency_s",
-                    "model_calls",
                     "prompt_tokens",
                     "completion_tokens",
                     "total_tokens",
                     "estimated_cost_usd",
-                    "key_point_coverage_heuristic",
                 )
             },
-            "total_model_calls": sum(a["model_calls"] for a in ok),
-            "total_tokens": sum(a["total_tokens"] for a in ok),
-            "mean_unsupported_rate": _mean(
-                [a.get("unsupported", {}).get("unsupported_rate") for a in ok]
+            "mean_key_point_coverage_heuristic": _mean(
+                [a.get("key_point_coverage_heuristic") for a in ok]
             ),
-            "total_unsupported_sentences": sum(
-                a.get("unsupported", {}).get("unsupported", 0) for a in ok
+            "total_model_calls": sum(a["model_calls"] for a in ok) if ok else None,
+            "total_tokens": sum(a["total_tokens"] for a in tok) if tok else None,
+            "items_with_incomplete_token_usage": len(ok) - len(tok),
+            "failed_model_calls": sum(a.get("failed_model_calls", 0) for a in every),
+            "failed_arm_model_calls": sum(a.get("model_calls", 0) for a in failed_arms),
+            "unsupported_judge": {
+                "completed": jstatus.count("completed"),
+                "partial": jstatus.count("partial"),
+                "failed": jstatus.count("failed"),
+                "not_run": jstatus.count("not_run") + len(failed_arms),
+            },
+            "mean_unsupported_rate": _mean([u.get("unsupported_rate") for u in measured]),
+            "total_unsupported_sentences": (
+                sum(u["unsupported"] for u in measured) if measured else None
+            ),
+            "total_judged_sentences": (
+                sum(u.get("judged", u.get("sentences", 0)) for u in measured) if measured else None
             ),
             "uncertainty_handled_heuristic": f"{sum(unc)}/{len(unc)}" if unc else None,
         }
@@ -428,7 +562,7 @@ def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any
             tm = [a["team"] for a in ok]
             s.update(
                 {
-                    f"mean_{k}": _mean([t[k] for t in tm])
+                    f"mean_{k}": _mean([t.get(k) for t in tm])
                     for k in (
                         "claim_support_coverage",
                         "contradictions_found",
@@ -439,38 +573,51 @@ def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any
             )
             s["fallback_used"] = sum(t["fallback_used"] for t in tm)
             pw = [p for r in rows for p in r["pairwise"] if p["team_arm"] == name]
-            judged = [p for p in pw if "winner_arm" in p]
+            pstatus = [_pairwise_status(p) for p in pw]
+            judged = [p for p, st in zip(pw, pstatus, strict=True) if st == "completed"]
             s["pairwise_vs_baseline"] = {
                 "wins": sum(p["winner_arm"] == name for p in judged),
                 "losses": sum(p["winner_arm"] == BASELINE for p in judged),
                 "ties": sum(p["winner_arm"] == "tie" for p in judged),
                 "not_judged": len(pw) - len(judged),
+                "judge_failed": pstatus.count("failed"),
+                "arm_failed": pstatus.count("not_run"),
                 "team_shown_as_A": sum(p["positions"]["A"] == name for p in pw),
             }
         arms[name] = s
     return arms
 
 
-def disclosure(summary: dict[str, Any], arm_names: list[str]) -> dict[str, Any]:
-    b = summary[BASELINE]
+def disclosure(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "note": "Team arms make many more model calls than the single-call baseline; compare "
         "quality metrics with this compute difference in mind. Judge calls are excluded.",
     }
+
+    def ratio(pairs: list[tuple[dict[str, Any], dict[str, Any]]], key: str) -> float | None:
+        den = sum(b[key] for b, _ in pairs)
+        return round(sum(t[key] for _, t in pairs) / den, 3) if den else None
+
     for name in arm_names:
         if name == BASELINE:
             continue
-        t = summary[name]
+        pairs = [
+            (r["arms"][BASELINE], r["arms"][name])
+            for r in rows
+            if not r["arms"][BASELINE].get("error") and not r["arms"][name].get("error")
+        ]
+        tok = [
+            (b, t)
+            for b, t in pairs
+            if b.get("tokens_complete", True) and t.get("tokens_complete", True)
+        ]
         out[name] = {
-            "call_ratio_vs_baseline": (
-                round(t["total_model_calls"] / b["total_model_calls"], 3)
-                if b["total_model_calls"]
-                else None
-            ),
-            "token_ratio_vs_baseline": (
-                round(t["total_tokens"] / b["total_tokens"], 3) if b["total_tokens"] else None
-            ),
-            "note": "ratios over totals of successful items per arm",
+            "paired_items": len(pairs),
+            "call_ratio_vs_baseline": ratio(pairs, "model_calls"),
+            "token_ratio_vs_baseline": ratio(tok, "total_tokens"),
+            "latency_ratio_vs_baseline": ratio(pairs, "latency_s"),
+            "note": "ratios over items where both arms succeeded (tokens: where every call of "
+            "both arms reported usage)",
         }
     return out
 
@@ -525,6 +672,7 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         "search": "none" if isinstance(search, NullSearch) else settings.search,
         "heuristics": "key_point_coverage_heuristic and uncertainty_handled_heuristic are "
         "case-insensitive substring/regex heuristics, not judgments of correctness.",
+        "token_notes": USAGE_NOTES,
     }
     if mock:
         metadata["note"] = (
@@ -554,22 +702,41 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
             "updated_at": None,
             "completed_items": 0,
             "current_item": None,
+            "running_arm": None,  # calls of the arm/judge in progress (survives a hard kill)
             "error": None,
         },
     )
     report: dict[str, Any] = {"metadata": metadata, "rows": rows}
 
-    def save(stage: str, *, final: bool = False) -> None:
+    def save(stage: str | None, *, final: bool = False) -> None:
         prog = metadata["progress"]
-        prog.update(last_stage=stage, updated_at=now_iso(), completed_items=len(rows))
+        if stage is not None:
+            prog["last_stage"] = stage
+        prog.update(updated_at=now_iso(), completed_items=len(rows))
         report["summary"] = summarise(rows, names)
-        report["disclosure"] = disclosure(report["summary"], names)
+        report["disclosure"] = disclosure(rows, names)
         try:
             write_atomic(path, report)
         except OSError as e:
             if final:
                 raise
             print(f"warning: checkpoint write failed ({e}); continuing", file=sys.stderr)
+
+    last_call_save = 0.0
+
+    def track(item_id: str, label: str) -> CallHook:
+        """Record each settled call of an arm/judge in progress.running_arm and checkpoint it."""
+        live: dict[str, Any] = {"item": item_id, "arm": label, "started_at": now_iso(), "calls": []}
+        metadata["progress"]["running_arm"] = live
+
+        def on_call(rec: dict[str, Any]) -> None:
+            nonlocal last_call_save
+            live["calls"].append(rec)
+            if time.monotonic() - last_call_save >= CALL_SAVE_INTERVAL_S:
+                last_call_save = time.monotonic()
+                save(None)
+
+        return on_call
 
     print(f"checkpoint: {path}", file=sys.stderr)
     save("started")
@@ -584,10 +751,16 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
                 if a.name in done and not done[a.name].get("error"):
                     res[a.name] = done[a.name]  # reused from the resumed checkpoint
                     continue
-                res[a.name] = await run_arm(a, judge, item, search)
+                hook = track(item["id"], a.name)
+                res[a.name] = await run_arm(a, judge, item, search, on_call=hook)
                 res[a.name]["completed_at"] = now_iso()
+                metadata["progress"]["running_arm"] = None
                 save(f"{item['id']}:{a.name}")
-            pw = [await pairwise(judge, item, res[BASELINE], res[n], rng) for n in names[1:]]
+            pw = []
+            for n in names[1:]:
+                hook = track(item["id"], f"pairwise:{n}")
+                pw.append(await pairwise(judge, item, res[BASELINE], res[n], rng, on_call=hook))
+            metadata["progress"]["running_arm"] = None
             rows.append(
                 {
                     "id": item["id"],
@@ -639,6 +812,19 @@ def print_table(report: dict[str, Any], path: Path) -> None:
         lines.append("  ".join(f"{v:>18}" if i == 0 else f"{v:>8}" for i, v in enumerate(vals)))
     print("\n".join(lines))
     print("* heuristic.  W/L/T = pairwise vs baseline (judge order randomised).")
+    for name, s in report["summary"].items():
+        j = s["unsupported_judge"]
+        if j["failed"] or j["partial"] or j["not_run"]:
+            print(
+                f"unsupported judge {name}: {j['completed']} completed, {j['partial']} partial, "
+                f"{j['failed']} failed, {j['not_run']} not run (failures excluded, not counted as 0)"
+            )
+        pw = s.get("pairwise_vs_baseline")
+        if pw and pw["not_judged"]:
+            print(
+                f"pairwise {name}: {pw['not_judged']} not judged ({pw['judge_failed']} judge "
+                f"failures, {pw['arm_failed']} arm failures); not counted as ties or losses"
+            )
     for name, d in report["disclosure"].items():
         if isinstance(d, dict):
             print(

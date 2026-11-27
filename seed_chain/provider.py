@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar
 
@@ -21,7 +23,9 @@ M = TypeVar("M", bound=BaseModel)
 
 
 class ProviderError(RuntimeError):
-    pass
+    def __init__(self, message: str, attempts: int | None = None) -> None:
+        super().__init__(message)
+        self.attempts = attempts  # HTTP attempts made, when known
 
 
 class BudgetExceeded(RuntimeError):  # deliberately not a ProviderError: never swallowed per step
@@ -44,6 +48,18 @@ class Completion:
     text: str
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    usage_reported: bool = True  # False: no counts in the response; the zeros are not measurements
+    cached_tokens: int | None = None  # usage.prompt_tokens_details.cached_tokens, when exposed
+    reasoning_tokens: int | None = None  # usage.completion_tokens_details.reasoning_tokens
+    reasoning_chars: int | None = None  # size of a separate thinking field (never answer text)
+    finish_reason: str | None = None
+    attempts: int = 1  # HTTP attempts inside the provider
+
+
+def _nested_int(d: Any, outer: str, inner: str) -> int | None:
+    v = d.get(outer) if isinstance(d, dict) else None
+    v = v.get(inner) if isinstance(v, dict) else None
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
 class Provider(Protocol):
@@ -75,6 +91,7 @@ class OpenAICompatibleProvider:
             headers["Authorization"] = f"Bearer {key}"
         url = self.cfg.base_url.rstrip("/") + "/chat/completions"
         last = "no attempt"
+        attempt = 0
         for attempt in range(self.max_retries + 1):
             try:
                 r = await self._client.post(url, json=body, headers=headers)
@@ -85,13 +102,29 @@ class OpenAICompatibleProvider:
                     try:
                         data = r.json()
                         usage = data.get("usage") or {}
-                        text = data["choices"][0]["message"].get("content") or ""
+                        choice = data["choices"][0]
+                        msg = choice["message"]
+                        text = msg.get("content") or ""
                         if not isinstance(text, str):
                             raise TypeError("content is not a string")
+                        p_tok, c_tok = usage.get("prompt_tokens"), usage.get("completion_tokens")
+                        # Ollama/vLLM put thinking in a separate field; only its size is kept
+                        thinking = msg.get("reasoning", msg.get("reasoning_content"))
+                        finish = choice.get("finish_reason")
                         return Completion(
                             text,
-                            int(usage.get("prompt_tokens") or 0),
-                            int(usage.get("completion_tokens") or 0),
+                            int(p_tok or 0),
+                            int(c_tok or 0),
+                            usage_reported=p_tok is not None and c_tok is not None,
+                            cached_tokens=_nested_int(
+                                usage, "prompt_tokens_details", "cached_tokens"
+                            ),
+                            reasoning_tokens=_nested_int(
+                                usage, "completion_tokens_details", "reasoning_tokens"
+                            ),
+                            reasoning_chars=len(thinking) if isinstance(thinking, str) else None,
+                            finish_reason=finish if isinstance(finish, str) else None,
+                            attempts=attempt + 1,
                         )
                     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
                         last = "malformed response"
@@ -105,7 +138,7 @@ class OpenAICompatibleProvider:
                     break  # client error: retrying will not help (and never log the body/key)
             if attempt < self.max_retries:
                 await asyncio.sleep(min(2**attempt, 8))
-        raise ProviderError(f"{req.name}: provider call failed ({last})")
+        raise ProviderError(f"{req.name}: provider call failed ({last})", attempts=attempt + 1)
 
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
@@ -126,8 +159,14 @@ def extract_json(text: str) -> Any:
     raise ValueError("no JSON object found in model output")
 
 
+CallHook = Callable[[dict[str, Any]], None]
+
+
 class Runner:
-    """Renders runtime prompts, enforces the per-job call budget, validates JSON, tracks usage."""
+    """Renders runtime prompts, enforces the per-job call budget, validates JSON, tracks usage.
+
+    Every provider call leaves one record in `usage.call_log` (agent, attempt, outcome, latency,
+    tokens as reported). `on_call`, if given, sees each record as soon as the call is settled."""
 
     def __init__(
         self,
@@ -136,6 +175,7 @@ class Runner:
         max_calls: int = 300,
         max_retries: int = 2,
         concurrency: int = 4,
+        on_call: CallHook | None = None,
     ) -> None:
         self._sem = asyncio.Semaphore(max(1, concurrency))
         self.provider = provider
@@ -143,10 +183,24 @@ class Runner:
         self.max_calls = max_calls
         self.max_retries = max_retries
         self.usage = Usage()
+        self.on_call = on_call
+
+    def _settle(self, rec: dict[str, Any], outcome: str, error: str | None = None) -> None:
+        rec["outcome"], rec["error"] = outcome, error
+        if outcome != "ok":
+            self.usage.failed_calls += 1
+        self.usage.call_log.append(rec)
+        if self.on_call:
+            self.on_call(rec)
 
     async def _call(
-        self, name: str, variables: dict[str, str], json_mode: bool, extra: str = ""
-    ) -> str:
+        self,
+        name: str,
+        variables: dict[str, str],
+        json_mode: bool,
+        extra: str = "",
+        attempt: int = 1,
+    ) -> tuple[str, dict[str, Any]]:
         if self.usage.calls >= self.max_calls:
             raise BudgetExceeded(f"call budget of {self.max_calls} exhausted")
         p = load_prompt(name)
@@ -161,31 +215,64 @@ class Runner:
         )
         self.usage.calls += 1
         self.usage.by_agent[name] = self.usage.by_agent.get(name, 0) + 1
+        rec: dict[str, Any] = {"seq": self.usage.calls, "agent": name, "attempt": attempt,
+                               "model": self.cfg.model, "json_mode": json_mode}  # fmt: skip
         async with self._sem:
-            c = await self.provider.complete(req)
+            t0 = time.perf_counter()  # provider time only, not the wait for a concurrency slot
+            try:
+                c = await self.provider.complete(req)
+            except ProviderError as e:
+                rec.update(latency_s=round(time.perf_counter() - t0, 3), prompt_tokens=None,
+                           completion_tokens=None, total_tokens=None,
+                           transport_attempts=e.attempts)  # fmt: skip
+                self._settle(rec, "provider_error", str(e))
+                raise
+            rec["latency_s"] = round(time.perf_counter() - t0, 3)
         self.usage.prompt_tokens += c.prompt_tokens
         self.usage.completion_tokens += c.completion_tokens
+        if not c.usage_reported:
+            self.usage.calls_without_usage += 1
+        rec.update(
+            prompt_tokens=c.prompt_tokens if c.usage_reported else None,
+            completion_tokens=c.completion_tokens if c.usage_reported else None,
+            total_tokens=c.prompt_tokens + c.completion_tokens if c.usage_reported else None,
+            cached_tokens=c.cached_tokens,
+            reasoning_tokens=c.reasoning_tokens,
+            reasoning_chars=c.reasoning_chars,
+            output_chars=len(c.text),
+            finish_reason=c.finish_reason,
+            transport_attempts=c.attempts,
+        )
         log.debug("call %s ok (%d+%d tokens)", name, c.prompt_tokens, c.completion_tokens)
-        return c.text
+        return c.text, rec
 
     async def text(self, name: str, variables: dict[str, str]) -> str:
-        return (await self._call(name, variables, json_mode=False)).strip()
+        text, rec = await self._call(name, variables, json_mode=False)
+        self._settle(rec, "ok")
+        return text.strip()
 
     async def json(self, name: str, variables: dict[str, str], model: type[M]) -> M:
         """Call and validate; on invalid output re-ask with the error, at most max_retries times."""
         extra = ""
         error = ""
-        for _ in range(self.max_retries + 1):
-            raw = await self._call(name, variables, json_mode=True, extra=extra)
+        for attempt in range(1, self.max_retries + 2):
+            raw, rec = await self._call(name, variables, True, extra=extra, attempt=attempt)
             try:
-                return model.model_validate(extract_json(raw))
+                out = model.model_validate(extract_json(raw))
             except (ValueError, ValidationError) as e:
                 error = str(e).splitlines()[0][:300]
+                self._settle(rec, "invalid_json", error)
                 extra = (
                     f"\n\nYour previous reply was invalid: {error}\n"
                     "Return only one valid JSON object matching the output format."
                 )
-        raise ProviderError(f"{name}: invalid JSON after {self.max_retries + 1} attempts ({error})")
+                continue
+            self._settle(rec, "ok")
+            return out
+        raise ProviderError(
+            f"{name}: invalid JSON after {self.max_retries + 1} attempts ({error})",
+            attempts=self.max_retries + 1,
+        )
 
     def cost_usd(self) -> float | None:
         if self.cfg.price_in_per_mtok is None or self.cfg.price_out_per_mtok is None:

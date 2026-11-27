@@ -40,14 +40,14 @@ def _spy_arms(monkeypatch, stop=None, exc=asyncio.CancelledError):
     """Record (item_index, arm) for every arm actually run; raise `exc` at `stop`."""
     real, calls, seen = REAL_RUN_ARM, [], []
 
-    async def spy(arm, judge, item, search):
+    async def spy(arm, judge, item, search, **kw):
         if item["id"] not in seen:
             seen.append(item["id"])
         key = (seen.index(item["id"]), arm.name)
         if key == stop:
             raise exc("stopped by test")
         calls.append(key)
-        return await real(arm, judge, item, search)
+        return await real(arm, judge, item, search, **kw)
 
     monkeypatch.setattr(harness, "run_arm", spy)
     return calls
@@ -58,7 +58,9 @@ def test_saves_at_start_after_each_arm_and_each_case(env, monkeypatch):
 
     def record(path, data):
         m = data["metadata"]
-        snaps.append((m["progress"]["last_stage"], m["status"], len(data["rows"])))
+        snap = (m["progress"]["last_stage"], m["status"], len(data["rows"]))
+        if not snaps or snaps[-1] != snap:  # per-call progress saves keep the last stage
+            snaps.append(snap)
         real(path, data)
 
     monkeypatch.setattr(harness, "write_atomic", record)
@@ -243,7 +245,11 @@ def test_hard_kill_after_baseline_resumes_without_repeating_calls(env, monkeypat
     )
     # Metrics after resuming equal an uninterrupted run (mock is deterministic; latency is not).
     assert _no_latency(new["summary"]) == _no_latency(full["summary"])
-    assert new["disclosure"] == full["disclosure"]
+    no_wall_clock = lambda d: {  # noqa: E731
+        k: {x: y for x, y in v.items() if "latency" not in x} if isinstance(v, dict) else v
+        for k, v in d.items()
+    }
+    assert no_wall_clock(new["disclosure"]) == no_wall_clock(full["disclosure"])
     pos = [[p["positions"] for p in r["pairwise"]] for r in new["rows"]]
     assert pos == [[p["positions"] for p in r["pairwise"]] for r in full["rows"]]
 

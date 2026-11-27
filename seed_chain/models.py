@@ -56,10 +56,40 @@ class ClaimRecord(BaseModel):
 
 
 class Usage(BaseModel):
+    """Token totals are sums of what the provider reported. When `calls_without_usage` > 0 some
+    calls reported no counts, so the totals are lower bounds, not measurements."""
+
     calls: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     by_agent: dict[str, int] = Field(default_factory=dict)
+    calls_without_usage: int = 0
+    failed_calls: int = 0  # provider errors + replies that failed JSON validation
+    call_log: list[dict[str, Any]] = Field(default_factory=list)  # one record per provider call
+
+    def per_agent(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for c in self.call_log:
+            a = out.setdefault(
+                c["agent"],
+                {"calls": 0, "ok": 0, "invalid_json": 0, "provider_error": 0, "json_retries": 0,
+                 "transport_retries": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                 "calls_without_usage": 0, "latency_s": 0.0},
+            )  # fmt: skip
+            a["calls"] += 1
+            a[c["outcome"]] = a.get(c["outcome"], 0) + 1
+            a["json_retries"] += c["attempt"] > 1
+            a["transport_retries"] += max(0, (c.get("transport_attempts") or 1) - 1)
+            if c["total_tokens"] is None:
+                a["calls_without_usage"] += 1
+            else:
+                a["prompt_tokens"] += c["prompt_tokens"]
+                a["completion_tokens"] += c["completion_tokens"]
+            a["latency_s"] = round(a["latency_s"] + c["latency_s"], 3)
+        return out
+
+    def report(self) -> dict[str, Any]:
+        return {**self.model_dump(), "per_agent": self.per_agent()}
 
 
 class TeamState(BaseModel):
@@ -72,3 +102,11 @@ class TeamState(BaseModel):
     decisions: list[str] = Field(default_factory=list)
     conflicts: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    # observability: stage status and the raw (validated, pre-filter) output of each stage
+    stages: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    planner_output: dict[str, Any] | None = None
+    extractor_output: dict[str, Any] | None = None
+    specialist_runs: list[dict[str, Any]] = Field(default_factory=list)
+    consistency_runs: list[dict[str, Any]] = Field(default_factory=list)
+    writer_output: dict[str, Any] | None = None
+    leak_check: dict[str, Any] | None = None
