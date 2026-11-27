@@ -175,6 +175,38 @@ def public_cfg(cfg: ModelConfig) -> dict[str, Any]:
         "max_tokens": cfg.max_tokens,
         "price_in_per_mtok": cfg.price_in_per_mtok,
         "price_out_per_mtok": cfg.price_out_per_mtok,
+        # reproducibility settings: part of `arms`/`judge`, so resume refuses if any changes
+        "json_mode": cfg.json_mode,
+        "timeout_s": cfg.timeout_s,
+        "seed": cfg.seed,
+        "provider_order": cfg.provider_order,
+        "quantizations": cfg.quantizations,
+        "allow_fallbacks": cfg.allow_fallbacks,
+        "reasoning": cfg.reasoning,
+        "openrouter_fields_sent": cfg.is_openrouter,  # routing/reasoning go only to OpenRouter
+    }
+
+
+REPORTED_COST_KEYS = ("reported_cost_usd", "reported_cost_known_usd", "reported_cost_complete",
+                      "calls_without_reported_cost")  # fmt: skip
+
+
+def judge_report(r: Any) -> dict[str, Any]:
+    """A judge runner's usage plus its provider-reported cost (complete or explicitly not)."""
+    return {**r.usage.report(), **r.reported_cost()}
+
+
+def cost_total(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Sum provider-reported cost over usage records. `usd` only when every record is complete;
+    `known_usd` is then a lower bound, never presented as the total."""
+    known = [x["reported_cost_known_usd"] for x in records if x.get("reported_cost_known_usd")]
+    complete = bool(records) and all(x.get("reported_cost_complete") for x in records)
+    return {
+        "usd": round(sum(known), 10) if complete else None,
+        "known_usd": round(sum(known), 10) if known else None,
+        "complete": complete,
+        "records": len(records),
+        "incomplete_records": sum(1 for x in records if not x.get("reported_cost_complete")),
     }
 
 
@@ -336,7 +368,7 @@ async def judge_unsupported(
                            "unsupported": 0, "unsupported_rate": None, "details": [],
                            "error": None, "attempts": 0}  # fmt: skip
     if not sentences:  # nothing to judge: zero of zero is a real zero (rate undefined)
-        return out, r.usage.report()
+        return out, judge_report(r)
     payload = [{"index": i, "sentence": s} for i, s in enumerate(sentences)]
     try:
         rep = await r.json(
@@ -351,7 +383,7 @@ async def judge_unsupported(
     except Exception as e:  # noqa: BLE001 - a failed judge is recorded, never fatal
         out.update(status="failed", unsupported=None, error=f"{type(e).__name__}: {e}")
         out["attempts"] = r.usage.calls
-        return out, r.usage.report()
+        return out, judge_report(r)
     out["attempts"] = r.usage.calls
     by_idx = {x.index: x for x in rep.results}
     bad = [
@@ -370,7 +402,7 @@ async def judge_unsupported(
             unsupported_rate=len(bad) / judged,
             details=bad,
         )
-    return out, r.usage.report()
+    return out, judge_report(r)
 
 
 def usage_row(result: dict[str, Any]) -> dict[str, Any]:
@@ -384,6 +416,11 @@ def usage_row(result: dict[str, Any]) -> dict[str, Any]:
         "total_tokens": u["prompt_tokens"] + u["completion_tokens"],
         "tokens_complete": complete,  # False: some calls reported no usage; sums are lower bounds
         "estimated_cost_usd": u["estimated_cost_usd"] if complete else None,
+        # provider-reported cost, kept apart from the estimate (never added to it)
+        "reported_cost_usd": u.get("reported_cost_usd"),
+        "reported_cost_known_usd": u.get("reported_cost_known_usd"),
+        "reported_cost_complete": bool(u.get("reported_cost_complete")),
+        "calls_without_reported_cost": u.get("calls_without_reported_cost"),
         "failed_model_calls": u.get("failed_calls", 0),
         "calls_without_usage": u.get("calls_without_usage", 0),
         "calls_by_agent": u["by_agent"],
@@ -478,7 +515,7 @@ async def pairwise(
         )
     except Exception as e:  # noqa: BLE001
         out.update(status="failed", error=f"{type(e).__name__}: {e}", attempts=r.usage.calls,
-                   judge_usage=r.usage.report())  # fmt: skip
+                   judge_usage=judge_report(r))  # fmt: skip
         return out
     out.update(
         status="completed",
@@ -486,7 +523,7 @@ async def pairwise(
         winner_arm=map_winner(v.winner, pos),
         reason=v.reason,
         attempts=r.usage.calls,
-        judge_usage=r.usage.report(),
+        judge_usage=judge_report(r),
     )
     return out
 
@@ -546,6 +583,13 @@ def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any
             ),
             "total_model_calls": sum(a["model_calls"] for a in ok) if ok else None,
             "total_tokens": sum(a["total_tokens"] for a in tok) if tok else None,
+            "mean_reported_cost_usd": _mean(
+                [a.get("reported_cost_usd") for a in ok if a.get("reported_cost_complete")]
+            ),
+            "items_with_incomplete_reported_cost": sum(
+                1 for a in ok if not a.get("reported_cost_complete")
+            ),
+            "reported_cost": cost_total(every),  # failed arms included: their calls were spent
             "items_with_incomplete_token_usage": len(ok) - len(tok),
             "failed_model_calls": sum(a.get("failed_model_calls", 0) for a in every),
             "failed_arm_model_calls": sum(a.get("model_calls", 0) for a in failed_arms),
@@ -598,6 +642,15 @@ def disclosure(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, An
     out: dict[str, Any] = {
         "note": "Team arms make many more model calls than the single-call baseline; compare "
         "quality metrics with this compute difference in mind. Judge calls are excluded.",
+        "reported_cost": {
+            "arms": cost_total([r["arms"][n] for r in rows for n in arm_names]),
+            "judge": cost_total(
+                [a["judge_usage"] for r in rows for a in r["arms"].values() if a.get("judge_usage")]
+                + [p["judge_usage"] for r in rows for p in r["pairwise"] if p.get("judge_usage")]
+            ),
+            "note": "provider-reported USD; `usd` is null unless every call reported a charge "
+            "(`known_usd` is then only a lower bound). Never mixed with estimated_cost_usd.",
+        },
     }
 
     def ratio(pairs: list[tuple[dict[str, Any], dict[str, Any]]], key: str) -> float | None:
@@ -630,6 +683,12 @@ def disclosure(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, An
 
 async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
     settings = load_settings()
+    if settings.search != "none":
+        raise SystemExit(
+            f"SEED_SEARCH={settings.search}: the standard evaluation is closed-book only. The team "
+            "can search but the single-agent baseline cannot, so a comparison with search on is "
+            "not like for like. Set SEED_SEARCH=none (a search-enabled baseline does not exist yet)."
+        )
     default = model_from_env("SEED_")
     cfgs = {
         "team": model_from_env("SEED_TEAM_", default),
@@ -839,7 +898,7 @@ def print_table(report: dict[str, Any], path: Path) -> None:
                 f"failures, {pw['arm_failed']} arm failures); not counted as ties or losses"
             )
     for name, d in report["disclosure"].items():
-        if isinstance(d, dict):
+        if isinstance(d, dict) and "call_ratio_vs_baseline" in d:
             print(
                 f"disclosure {name}: calls x{f(d['call_ratio_vs_baseline'])}, "
                 f"tokens x{f(d['token_ratio_vs_baseline'])} vs baseline"

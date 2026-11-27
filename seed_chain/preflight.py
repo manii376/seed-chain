@@ -22,7 +22,8 @@ JUDGE_PROMPTS = {"pairwise_judge", "unsupported_claim_judge"}
 RUNTIME_DIR = Path(__file__).resolve().parents[1] / "prompts" / "runtime"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"}  # noqa: S104
 FAIRNESS_FIELDS = ("provider", "base_url", "model", "temperature", "max_tokens", "json_mode",
-                   "timeout_s")  # fmt: skip
+                   "timeout_s", "seed", "provider_order", "quantizations", "allow_fallbacks",
+                   "reasoning")  # fmt: skip
 
 READY_MOCK = "READY FOR MOCK TESTING"
 READY_LIVE = "READY FOR LIVE PROVIDER CONNECTION"
@@ -55,6 +56,11 @@ def _check_model(rep: Report, role: str, prefix: str, cfg: ModelConfig, producti
     key = "set" if cfg.api_key.get_secret_value() else "missing"
     rep.lines.append(f"  {role:<9} provider={cfg.provider} model={cfg.model or '(empty)'} "
                      f"base_url={cfg.base_url} key={key}")  # fmt: skip
+    routing = (f"order={','.join(cfg.provider_order) or 'any'} "
+               f"quantizations={','.join(cfg.quantizations) or 'any'} "
+               f"allow_fallbacks={cfg.allow_fallbacks} reasoning={cfg.reasoning}"
+               if cfg.is_openrouter else "not sent (OpenRouter-only settings; not an OpenRouter URL)")  # fmt: skip
+    rep.lines.append(f"            max_tokens={cfg.max_tokens} seed={cfg.seed} routing: {routing}")
     if cfg.provider not in ("openai", "mock"):
         rep.errors.append(f"{role}: {prefix}PROVIDER must be openai or mock, not {cfg.provider!r}")
         return
@@ -109,6 +115,11 @@ def check(production: bool = False, require_search: bool = False) -> Report:
             rep.errors.append("judge: SEED_JUDGE_API_KEY must be a separate key from SEED_API_KEY")
 
     rep.lines.append(f"Search: SEED_SEARCH={s.search}")
+    rep.lines.append(
+        "  evaluation: closed-book, allowed" if s.search == "none" else
+        "  evaluation: seed-chain-eval REFUSES to run (the baseline has no search; not like for like)"
+    )  # fmt: skip
+    rep.lines.append(f"Budget: SEED_MAX_CALLS_PER_JOB={s.max_calls_per_job} (hard maximum 120)")
     if s.search not in ("none", "searxng", "tavily"):
         rep.errors.append(f"SEED_SEARCH must be none, searxng or tavily, not {s.search!r}")
     elif s.search == "tavily" and not s.search_api_key.get_secret_value():
