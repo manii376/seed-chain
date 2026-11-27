@@ -43,12 +43,17 @@ class SearxngSearch:
             items = r.json().get("results", [])[:limit]
         return [
             SearchResult(
-                title=str(i.get("title", ""))[:200],
-                snippet=str(i.get("content", ""))[:800],
-                url=str(i.get("url", ""))[:500],
+                title=_text(i.get("title"))[:200],
+                snippet=_text(i.get("content"))[:800],
+                url=_text(i.get("url"))[:500],
             )
             for i in items
         ]
+
+
+def _text(value: object) -> str:
+    """Untrusted field as valid UTF-8 text (lone surrogates replaced)."""
+    return str(value or "").encode("utf-8", "replace").decode("utf-8")
 
 
 def make_search(kind: str, url: str) -> SearchTool:
@@ -57,7 +62,12 @@ def make_search(kind: str, url: str) -> SearchTool:
     return NullSearch()
 
 
-def format_results(results: list[SearchResult]) -> str:
+def format_results(results: list[SearchResult], ids: list[str] | None = None) -> str:
+    """One line per result; with `ids`, each line starts with its source id ([S1]) to cite."""
     if not results:
         return "(no tool results)"
-    return "\n".join(f"- {r.title}: {r.snippet} ({r.url})" for r in results)
+    tags = [f"[{i}] " for i in ids] if ids else [""] * len(results)
+    return "\n".join(
+        f"- {t}{r.title}: {r.snippet} ({r.url or 'no URL returned'})"
+        for t, r in zip(tags, results, strict=True)
+    )

@@ -17,7 +17,12 @@ measure that. **It makes no claim that the team wins. Run the benchmark to find 
 
 Docs: [architecture](docs/architecture.md) · [decisions](docs/decisions.md) ·
 [security model](docs/security-model.md) · [security review](docs/security-review.md) ·
-[roadmap](docs/implementation-roadmap.md) · [build state](docs/BUILD_STATE.md)
+[roadmap](docs/implementation-roadmap.md) · [build state](docs/BUILD_STATE.md) ·
+[deployment plan](docs/MCP_DEPLOYMENT_PLAN.md) · [hackathon compliance](docs/SEED_HACKATHON_COMPLIANCE.md) ·
+[deployability report](docs/MCP_DEPLOYABILITY_REPORT.md) · [submission checklist](docs/SUBMISSION_CHECKLIST.md)
+
+**Deployment status:** the server is container-ready and tested locally with the mock provider. It
+is **not publicly deployed yet**; see the deployment plan.
 
 ## Install
 
@@ -34,12 +39,36 @@ cp .env.example .env                       # then set SEED_BASE_URL / SEED_API_K
 ```bash
 # offline smoke run (mock provider, canned outputs, no API key)
 SEED_PROVIDER=mock seed-chain                         # MCP over stdio
-seed-chain --transport streamable-http --port 8000    # MCP at http://127.0.0.1:8000/mcp
+SEED_PROVIDER=mock seed-chain --transport streamable-http   # MCP at http://127.0.0.1:8000/mcp
+python scripts/mcp_smoke.py http://127.0.0.1:8000/mcp --solve --poll 1   # end-to-end check
 
 pytest -q && ruff check .                             # tests + lint
 ```
 
 On Windows PowerShell, set the variable first: `$env:SEED_PROVIDER="mock"`.
+
+Local development binds to `127.0.0.1` by default. The MCP SDK then enables DNS-rebinding
+protection, so requests carrying any other `Host` header get HTTP 421 ("Invalid Host header").
+That is correct on a laptop and wrong behind a public proxy, which is why the container binds
+`0.0.0.0`.
+
+### Container (public deployment)
+
+```bash
+docker build -t seed-chain .
+docker run --rm -p 8000:8000 -v seed-chain-data:/data \
+  -e SEED_BASE_URL=https://<provider>/v1 -e SEED_API_KEY=<server-side key> -e SEED_MODEL=<model> \
+  seed-chain                                   # MCP at http://<host>:8000/mcp
+```
+
+The image runs `python -m seed_chain.server` as UID 10001 with `SEED_TRANSPORT=streamable-http`,
+`SEED_HOST=0.0.0.0`, `PORT=8000` (platforms may override `PORT`) and `SEED_DB_PATH=/data/seed_chain.db`.
+Mount a **persistent, writable block-storage volume** at `/data`, or job history is lost on every
+restart. Run exactly **one** instance per database and deploy stop-then-start. Provide model
+credentials only as runtime environment variables or platform secrets; the image contains none.
+Put TLS in front (platform edge or a reverse proxy) so judges connect to `https://<host>/mcp`.
+After each deploy, run `python scripts/mcp_smoke.py https://<host>/mcp` from another network
+(add `--solve` only when you accept the model cost). Full checklist: [deployment plan](docs/MCP_DEPLOYMENT_PLAN.md).
 
 ### MCP client configuration
 
@@ -62,9 +91,10 @@ stdio (Claude Desktop / Claude Code `.mcp.json` style):
 }
 ```
 
-Remote judging (streamable HTTP): start `seed-chain --transport streamable-http --host 0.0.0.0 --port 8000`
-and connect to `http://<host>:8000/mcp`, for example `claude mcp add --transport http seed-chain http://<host>:8000/mcp`.
-The judge's own model credentials go in the server's environment.
+Remote judging (Streamable HTTP): judges connect to the public HTTPS endpoint with **no login, no
+API key and no token**, for example `claude mcp add --transport http seed-chain https://<host>/mcp`.
+The server is stateless at the MCP layer (no session to expire) and answers with plain JSON. The
+model provider's key exists only in the server's environment and is never sent to MCP clients.
 
 Local small model via Ollama: `SEED_BASE_URL=http://localhost:11434/v1 SEED_MODEL=qwen2.5:7b-instruct SEED_API_KEY=`.
 
@@ -72,16 +102,18 @@ Local small model via Ollama: `SEED_BASE_URL=http://localhost:11434/v1 SEED_MODE
 
 ### `solve(prompt: string)` and `baseline(prompt: string)`
 
-Both start a background job and return a **job envelope**:
+Both start a background job and return a **job envelope** immediately:
 
 ```json
-{"job_id": "a_TdtfSVmBN07tLoxpUJkQ", "kind": "solve", "status": "running",
- "poll": "call trace(job_id) until status is completed or failed"}
+{"job_id": "a_TdtfSVmBN07tLoxpUJkQ", "kind": "solve", "status": "queued", "done": false,
+ "poll": "Call trace(job_id) every 15-30 seconds until done is true."}
 ```
 
-If the job finishes within `SEED_SOLVE_WAIT_S` seconds (default 0), the envelope is returned with
-`"status": "completed"` and a `result`. Failures give `"status": "failed", "error": "..."`. Invalid
-input gives `{"error": "..."}`.
+`status` is `queued` (accepted, waiting for a worker), `running`, `completed`, `failed` or
+`interrupted` (the server restarted or shut down first). `done` is true once the status can no
+longer change. If the job finishes within `SEED_SOLVE_WAIT_S` seconds (default 0), the envelope
+already carries `"status": "completed"` and a `result`. Invalid input, a full queue or the daily job
+limit give `{"error": "..."}` in plain language and create no job.
 
 `solve` result:
 
@@ -106,6 +138,13 @@ input gives `{"error": "..."}`.
   "gaps": [], "messages": [ /* MESSAGE contract */ ], "decisions": ["T1: Use whole units."],
   "conflicts": [], "removed_sentences": [{"sentence": "...", "reason": "..."}],
   "plan": { /* PLAN contract */ }, "baseline_answer": "...",
+  "sources": [{"id": "S1", "title": "...", "url": "https://...", "snippet": "...",
+               "retrieved": [{"agent": "T1", "stage": "initial", "query": "..."}]}],
+  "source_retrieval": {"search": "disabled", "sources_retrieved": 0, "claims_with_sources": [],
+                       "unsourced_source_claims": [], "note": "External search is disabled ..."},
+  "stages": {"plan": {"status": "completed", "tasks": 3}, "...": {}},
+  "planner_output": {}, "extractor_output": {}, "specialist_runs": [], "consistency_runs": [],
+  "writer_output": {}, "leak_check": {},
   "fallback": null,                       // or {"used": "baseline", "reason": "..."}
   "warnings": [], "usage": {"calls": 38, "prompt_tokens": 0, "completion_tokens": 0,
                             "by_agent": {}, "model": "...", "estimated_cost_usd": null},
@@ -115,18 +154,39 @@ input gives `{"error": "..."}`.
 
 `baseline` result: `{"job_id", "mode": "baseline", "answer": "...", "usage": {...}, "latency_s"}`.
 
+**Sources.** With search enabled (`SEED_SEARCH=searxng`), every search result is recorded as
+`S1`, `S2`… as the search tool returned it (title flattened to one line; only plain `http(s)` URLs are kept). A claim whose
+evidence type is `source` is linked to a result only if its evidence cites one that its own
+specialist was shown; Python then appends `[provenance: S1 = <title> <url>]` to `evidence.detail`,
+or `[provenance: no retrieved source matches this citation; treat as unsourced]`. `final_text`
+gains a `Sources:` list only for sources linked to claims in the answer. With search disabled (the
+default) there are no URLs, nothing is added, and `source_retrieval.note` says so.
+
 ### `trace(job_id: string)`
 
 ```jsonc
-{"job_id": "...", "kind": "solve", "status": "running|completed|failed",
- "created_at": "...", "updated_at": "...", "error": null,
- "events": [{"seq": 1, "stage": "plan", "at": "...", "data": {...}}, ...],
- "result": { /* as above, once completed */ }}
+{"job_id": "...", "kind": "solve", "status": "queued|running|completed|failed|interrupted",
+ "done": false, "created_at": "...", "started_at": null, "finished_at": null, "updated_at": "...",
+ "error": null,
+ "result": { /* as above, only when completed */ },
+ "partial_result": { /* failed/interrupted: everything recorded before the stop, plus usage and
+                        error; stages never reached are "not_executed" */ },
+ "events": [{"seq": 1, "stage": "job_queued", "at": "...", "data": {"status": "queued"}}, ...]}
 ```
 
-Stages: `plan, baseline, extract, specialists, communication, consistency, decide, write`
-(`fallback` if the team pipeline had to stop). Unknown ids return `{"error": "unknown job_id"}`.
-The job id is a 128-bit capability: keep it private.
+Events: lifecycle (`job_queued`, `job_started`, `job_completed`, `job_failed`, `job_interrupted`)
+and pipeline progress (`plan, baseline, extract, specialists, communication, consistency, decide,
+write`, `fallback` if the team had to stop), each with a timestamp. Unknown ids return
+`{"error": "unknown job_id: no job with this id exists on this server"}`. The job id is a 128-bit
+capability: keep it private.
+
+**Large traces.** If a trace is larger than `SEED_MAX_TRACE_BYTES` (default 40,000 bytes of compact
+JSON), its largest sections (for example `usage.call_log` or `claim_trail`) are replaced by stubs
+such as `{"omitted": true, "bytes": 55025, "items": 40, "retrieve": "trace(job_id,
+section='claim_trail', page=1)"}`, and a top-level `truncated` object lists every omitted section.
+The status, `final_text`, `final_answer`, `fallback`, `source_retrieval` and errors are never
+omitted. `trace(job_id, section=..., page=...)` returns one section, paged so each page fits the
+budget, with `pages` and `next_page`. Nothing is deleted.
 
 ## Pipeline
 
@@ -195,7 +255,11 @@ See [.env.example](.env.example) for the full annotated list. The main ones:
 | `SEED_JOB_TIMEOUT_S` | 900 | per-job wall clock |
 | `SEED_SOLVE_WAIT_S` | 0 | wait for inline result before returning a handle |
 | `SEED_SEARCH` / `SEED_SEARCH_URL` | `none` | `searxng` + URL to enable search |
-| `SEED_DB_PATH` | `seed_chain.db` | SQLite file |
+| `SEED_DB_PATH` | `seed_chain.db` | SQLite file (container: `/data/seed_chain.db`) |
+| `SEED_MAX_JOBS_PER_DAY` | 100 | accepted solve+baseline jobs per UTC day (0 = off); polling not counted |
+| `SEED_MAX_REQUEST_BYTES` | 262144 | HTTP request body limit (413 above it) |
+| `SEED_MAX_TRACE_BYTES` | 40000 | `trace` response budget before sections are paged (0 = off) |
+| `SEED_TRANSPORT` / `SEED_HOST` / `PORT` | `stdio` / `127.0.0.1` / 8000 | server transport, bind address, port (container: `streamable-http` / `0.0.0.0` / 8000) |
 | `SEED_TEAM_*`, `SEED_BASELINE_*`, `SEED_JUDGE_*` | fall back to `SEED_*` | per-arm evaluation models |
 
 ## Known limitations
@@ -207,6 +271,9 @@ See [.env.example](.env.example) for the full annotated list. The main ones:
   means some number in the claim equals the recomputed value, within the claim's rounding.
 - The question-leak check is lexical (normalised text and numbers). A paraphrase can slip past it.
 - A team run costs many more model calls than the baseline (about 40 for a 4-claim, 3-task mock run). The evaluation output reports this.
-- Job isolation is by unguessable id only. There are no accounts. Put the HTTP transport behind an
-  authenticating proxy for multi-tenant use.
-- Jobs interrupted by a server restart are marked failed, not resumed.
+- Job isolation is by unguessable id only. There are no accounts, by design: the public judge
+  endpoint must not require authentication. Anyone holding a job id can read its trace.
+- Jobs interrupted by a server restart are marked `interrupted` (with a partial trace when the
+  shutdown was graceful), not resumed.
+- The public endpoint has no per-user quota. `SEED_MAX_JOBS_PER_DAY` is a runaway backstop, not a
+  spending cap; set a hard spending limit with the model provider.

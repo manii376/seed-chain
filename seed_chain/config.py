@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from pydantic import BaseModel, Field, SecretStr
@@ -28,6 +29,9 @@ class Settings(BaseModel):
     max_claims: int = 40
     concurrency: int = 4
     max_calls_per_job: int = 300
+    max_jobs_per_day: int = 100  # accepted solve+baseline jobs per UTC day; 0 disables the limit
+    max_request_bytes: int = 262_144  # HTTP request body cap
+    max_trace_bytes: int = 40_000  # trace() response budget (compact JSON); 0 = unlimited
     max_retries: int = 2  # per model call, for transport errors and invalid JSON
     max_revisions: int = 2  # fixed by spec; values above 2 are clamped
     communication_rounds: int = 1
@@ -49,7 +53,23 @@ def load_dotenv(path: str | Path = ".env") -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+        value = value.strip()
+        if value[:1] in ("'", '"'):
+            value = value[1:].partition(value[0])[0]  # quoted: keep everything up to the close
+        else:
+            value = re.sub(r"(?:^|\s+)#.*$", "", value)  # unquoted: drop an inline "  # comment"
+        os.environ.setdefault(key.strip(), value)
+
+
+def _env_int(key: str, value: str) -> int:
+    """Parse a non-negative integer environment variable, naming the variable on failure."""
+    try:
+        n = int(value)
+    except ValueError:
+        n = -1
+    if n < 0:
+        raise ValueError(f"{key} must be a non-negative integer, got {value!r}")
+    return n
 
 
 def model_from_env(prefix: str = "SEED_", fallback: ModelConfig | None = None) -> ModelConfig:
@@ -73,7 +93,12 @@ def model_from_env(prefix: str = "SEED_", fallback: ModelConfig | None = None) -
         base["api_key"] = SecretStr("")  # a different endpoint must not receive the fallback key
     for field, suffix in mapping.items():
         if (v := env.get(prefix + suffix)) not in (None, ""):
-            base[field] = v.lower() in ("1", "true", "yes") if field == "json_mode" else v
+            if field == "json_mode":
+                base[field] = v.lower() in ("1", "true", "yes")
+            elif field == "max_tokens":
+                base[field] = _env_int(prefix + suffix, v)
+            else:
+                base[field] = v
     return ModelConfig.model_validate(base)
 
 
@@ -87,12 +112,15 @@ def load_settings() -> Settings:
         "max_claims": "SEED_MAX_CLAIMS",
         "concurrency": "SEED_CONCURRENCY",
         "max_calls_per_job": "SEED_MAX_CALLS_PER_JOB",
+        "max_jobs_per_day": "SEED_MAX_JOBS_PER_DAY",
+        "max_request_bytes": "SEED_MAX_REQUEST_BYTES",
+        "max_trace_bytes": "SEED_MAX_TRACE_BYTES",
         "max_retries": "SEED_MAX_RETRIES",
         "communication_rounds": "SEED_COMMUNICATION_ROUNDS",
     }
     for field, key in ints.items():
         if env.get(key):
-            setattr(s, field, int(env[key]))
+            setattr(s, field, _env_int(key, env[key]))
     for field, key in {
         "db_path": "SEED_DB_PATH",
         "search": "SEED_SEARCH",

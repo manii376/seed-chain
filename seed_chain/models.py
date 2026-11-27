@@ -110,3 +110,8 @@ class TeamState(BaseModel):
     consistency_runs: list[dict[str, Any]] = Field(default_factory=list)
     writer_output: dict[str, Any] | None = None
     leak_check: dict[str, Any] | None = None
+    plan: dict[str, Any] | None = None  # the validated plan the team executed
+    removed_sentences: list[dict[str, Any]] = Field(default_factory=list)
+    # provenance: search results as returned (S1, S2...) and the claims citing them
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+    claim_sources: dict[str, list[str]] = Field(default_factory=dict)

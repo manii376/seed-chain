@@ -1,0 +1,8 @@
+# Allowlist: nothing enters the build context unless re-included here, so .env, *.db, results/,
+# .git/, .venv/, .claude/, .codex/, tests/ and docs/ can never be copied into the image.
+*
+!requirements.lock
+!seed_chain
+!prompts
+**/__pycache__
+**/*.pyc

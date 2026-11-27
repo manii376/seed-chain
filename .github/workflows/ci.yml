@@ -13,7 +13,88 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]"
+      - run: pip install -c requirements.lock -e ".[dev]"
       - run: ruff check .
       - run: ruff format --check .
-      - run: pytest -q
+      - name: Unit tests
+        run: pytest -q --ignore=tests/test_http.py
+      - name: MCP Streamable HTTP integration tests
+        env:
+          CI: "true" # also enables the 0.0.0.0 bind test
+        run: pytest -q tests/test_http.py
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the MCP client for the smoke test
+        run: pip install -r requirements.lock
+      - name: Write CI helper scripts
+        run: |
+          cat > "$RUNNER_TEMP/wait_ready.py" <<'EOF'
+          # Wait until tools/list answers (a bare TCP connect can succeed at docker's port proxy).
+          import json, time, urllib.request
+          body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+          headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+          for _ in range(90):
+              try:
+                  req = urllib.request.Request("http://127.0.0.1:8000/mcp", body, headers)
+                  with urllib.request.urlopen(req, timeout=2) as r:
+                      if r.status == 200:
+                          raise SystemExit(0)
+              except OSError:
+                  pass
+              time.sleep(1)
+          raise SystemExit("the server did not answer tools/list within 90 s")
+          EOF
+          cat > "$RUNNER_TEMP/job_check.py" <<'EOF'
+          # No argument: run a baseline job to completion and print its id.
+          # With a job id: require trace(job_id) to return it as completed.
+          import asyncio, sys
+          from mcp import Client
+          async def main(job_id):
+              async with Client("http://127.0.0.1:8000/mcp") as c:
+                  async def trace():
+                      return (await c.call_tool("trace", {"job_id": job_id})).structured_content
+                  if job_id is None:
+                      env = (await c.call_tool("baseline", {"prompt": "restart check"})).structured_content
+                      job_id = env["job_id"]
+                      for _ in range(240):
+                          if (await trace())["done"]:
+                              break
+                          await asyncio.sleep(0.5)
+                  t = await trace()
+                  assert t.get("status") == "completed", t
+                  print(job_id)
+          asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else None))
+          EOF
+      - name: Build image
+        run: docker build -t seed-chain:ci .
+      - name: Start container (mock provider, named volume)
+        run: |
+          docker run -d --name seed-chain -e SEED_PROVIDER=mock -p 8000:8000 -v seed-data:/data seed-chain:ci
+          python "$RUNNER_TEMP/wait_ready.py"
+      - name: MCP smoke test
+        run: python scripts/mcp_smoke.py http://127.0.0.1:8000/mcp --solve --poll 0.5 --timeout 120
+      - name: Non-root user and no repository extras in the image
+        run: |
+          test "$(docker exec seed-chain id -u)" = "10001"
+          docker exec seed-chain sh -c 'for f in .env tests docs; do if [ -e "/app/$f" ]; then echo "unexpected /app/$f"; exit 1; fi; done'
+      - name: Completed job survives a container restart
+        run: |
+          python "$RUNNER_TEMP/job_check.py" > "$RUNNER_TEMP/job_id"
+          docker restart seed-chain
+          python "$RUNNER_TEMP/wait_ready.py"
+          python "$RUNNER_TEMP/job_check.py" "$(cat "$RUNNER_TEMP/job_id")"
+      - name: Graceful stop exits 0
+        run: |
+          docker stop seed-chain
+          code="$(docker inspect -f '{{.State.ExitCode}}' seed-chain)"
+          echo "exit code: $code"
+          test "$code" = "0"
+      - name: Container logs
+        if: failure()
+        run: docker logs seed-chain || true

@@ -52,6 +52,18 @@ STAGES = (
 )  # fmt: skip
 
 
+_PROVENANCE = " [provenance: "  # Python-written suffix on a "source" claim's evidence.detail
+_WEB_URL = re.compile(r"https?://[^\s<>()\[\]\"'`]+", re.IGNORECASE)
+SOURCE_NOTES = {
+    "disabled": "External search is disabled on this server, so no source titles or URLs exist. "
+    "Each claim's evidence says whether it came from the request (given), a checked calculation, "
+    "a derivation from other claims, model knowledge or an assumption.",
+    "none": "Search is enabled but returned no results for this task, so no sources are cited.",
+    "retrieved": "Sources are search results as the search tool returned them. A claim is "
+    "linked to a source only when its evidence cites a result its own agent was shown.",
+}
+
+
 def _rollup(total: int, failed: int) -> str:
     return "completed" if not failed else "failed" if failed >= total else "partial"
 
@@ -320,6 +332,12 @@ class Pipeline:
         self._baseline = ""
         self._next_gap = 1
         self._state: TeamState | None = None
+        self._mode: str | None = None
+
+    @property
+    def mode(self) -> str | None:
+        """None until solve() or baseline() has accepted the prompt, then "solve" or "baseline"."""
+        return self._mode
 
     def emit(self, stage: str, **payload: Any) -> None:
         self._emit(stage, payload)
@@ -335,6 +353,7 @@ class Pipeline:
 
     async def baseline(self, prompt: str) -> dict[str, Any]:
         prompt = self.check_prompt(prompt)
+        self._mode = "baseline"
         t0 = time.perf_counter()
         answer = await self.r.text("generalist_answer", {"prompt": wrap_data(prompt)})
         self.emit("baseline", chars=len(answer))
@@ -349,6 +368,7 @@ class Pipeline:
 
     async def solve(self, prompt: str) -> dict[str, Any]:
         prompt = self.check_prompt(prompt)
+        self._mode = "solve"
         t0 = time.perf_counter()
         st = self._state = TeamState()
         tools = ["calculator", "none"] + (["search"] if self.search.available else [])
@@ -359,6 +379,7 @@ class Pipeline:
         )  # a failing baseline call fails the job: there is nothing to fall back to
         self._stage(st, "draft", "completed", chars=len(baseline))
         self._baseline = baseline
+        st.plan = plan.model_dump()
         self.emit("plan", plan=plan.model_dump())
         self.emit("baseline", chars=len(baseline))
         base: dict[str, Any] = {
@@ -394,7 +415,7 @@ class Pipeline:
             "status": "completed",
             "fallback": None,
             "final_answer": final.model_dump(),
-            "final_text": render_text(final),
+            "final_text": render_text(final, self._cited_sources(final, st)),
             "removed_sentences": removed,
             **self._trail(st),
             "usage": self.usage_report(),
@@ -461,6 +482,7 @@ class Pipeline:
             mapping[c.id] = new_id
             c.id = new_id
             c.task_id = force_task or (c.task_id if c.task_id in task_ids else plan.tasks[0].id)
+            self._link_sources(c, origin, st)
             admitted.append((c, list(c.evidence.depends_on), notes))
         out = []
         for c, deps, notes in admitted:
@@ -516,7 +538,9 @@ class Pipeline:
         tool_results = "(no tool results)"
         if "search" in task.tools and self.search.available:
             try:
-                tool_results = format_results(await self.search.search(task.goal))
+                found = await self.search.search(task.goal)
+                ids = self._register_sources(st, found, task.goal, agent=task.id, stage=run)
+                tool_results = format_results(found, ids)
             except Exception as e:  # noqa: BLE001 - search is optional; never fatal
                 st.warnings.append(f"search failed for {task.id}: {type(e).__name__}")
         idx = [t.id for t in plan.tasks].index(task.id) + 1
@@ -658,7 +682,11 @@ class Pipeline:
                 found = await self.search.search(item.question)
             except Exception:  # noqa: BLE001
                 return None
-            return {"from": "tool", "answer": format_results(found)} if found else None
+            if not found:
+                return None
+            ids = self._register_sources(st, found, item.question, agent=asker, stage="gap",
+                                         gap=item.id)  # fmt: skip
+            return {"from": "tool", "answer": format_results(found, ids)}
         if isinstance(item, Message):
             responder = item.to if item.to.startswith("T") else "lead"
             question = item.body
@@ -736,9 +764,14 @@ class Pipeline:
             }
         task = next((t for t in plan.tasks if t.id == c.task_id), None)
         tool_results = "(no tool results)"
-        if task and "search" in task.tools and self.search.available:
+        shown: list[str] = []
+        if task and "search" in task.tools and self.search.available and self._state:
             try:  # verifier searches from the neutral question only, never from the claim
-                tool_results = format_results(await self.search.search(q.question))
+                found = await self.search.search(q.question)
+                shown = self._register_sources(self._state, found, q.question,
+                                               agent="blind_verifier", stage="verification",
+                                               claim=c.id)  # fmt: skip
+                tool_results = format_results(found, shown)
             except Exception as e:  # noqa: BLE001 - search is optional
                 log.info("verifier search failed: %s", type(e).__name__)
         variables = build_blind_verifier_vars(q, prompt, tool_results)
@@ -798,6 +831,7 @@ class Pipeline:
             comparison=cmp.model_dump(),
             numeric=numeric[0],
             numeric_detail=numeric[1],
+            sources_shown=shown,
         )
         return {**result, "verdict": cmp.verdict, "basis": basis, "reason": cmp.reason}
 
@@ -968,6 +1002,8 @@ class Pipeline:
         new.evidence.depends_on = [
             d for d in new.evidence.depends_on if d in old.evidence.depends_on
         ]
+        if self._state is not None:
+            self._link_sources(new, rec.origin, self._state)
         rec.revisions += 1
         rec.claim = new
         rec.versions.append(new.model_copy(deep=True))
@@ -1025,7 +1061,7 @@ class Pipeline:
                     Sentence(sentence=c.text, claims=[k]) for k, c in assumed.items()
                 ],
             )
-        removed: list[dict[str, Any]] = []
+        removed = st.removed_sentences  # on the state, so a partial trace keeps what was removed
         body: list[Sentence] = []
         assumptions: list[Sentence] = []
         for s, section in [(s, "answer") for s in fa.answer] + [
@@ -1127,12 +1163,18 @@ class Pipeline:
         return out
 
     def partial_trace(self, error: str | None = None) -> dict[str, Any]:
-        """What an unfinished solve() recorded. Stages it never reached are `not_executed`; a
-        stage it was still in is `failed` (with `error`), or `incomplete` if no error is given."""
+        """What an unfinished solve() or baseline() recorded. Stages it never reached are
+        `not_executed`; a stage it was still in is `failed` (with `error`), or `incomplete` if no
+        error is given. Nothing is filled in for work that did not happen."""
+        if self._mode == "baseline":  # one call, and it did not return
+            stage = {"status": "failed", "error": error} if error else {"status": "incomplete"}
+            return {"mode": "baseline", "answer": None, "stages": {"generalist_answer": stage}}
         st = self._state or TeamState()
         return {
             "mode": "solve",
+            "plan": st.plan,
             "baseline_answer": self._baseline or None,
+            "removed_sentences": st.removed_sentences,
             **self._trail(st, error),
         }
 
@@ -1142,6 +1184,84 @@ class Pipeline:
         u["estimated_cost_usd"] = self.r.cost_usd()
         return u
 
+    # ---------------- provenance
+
+    def _register_sources(
+        self, st: TeamState, results: list[Any], query: str, **retrieval: Any
+    ) -> list[str]:
+        """Record search results as returned (S1, S2...; one id per URL) and who saw them. Titles
+        are flattened to one line without brackets and only plain http(s) URLs are kept, because
+        both are later printed in final_text after the leak check."""
+        ids = []
+        for r in results:
+            url = r.url if _WEB_URL.fullmatch(r.url or "") else None
+            title = re.sub(r"[\[\]]", "", " ".join(r.title.split()))
+            src = next(
+                (x for x in st.sources
+                 if (x["url"] == url if url else x["url"] is None and x["title"] == title)),
+                None,
+            )  # fmt: skip
+            if src is None:
+                src = {"id": f"S{len(st.sources) + 1}", "title": title, "url": url,
+                       "snippet": r.snippet, "retrieved": []}  # fmt: skip
+                st.sources.append(src)
+            src["retrieved"].append({**retrieval, "query": query[:300]})
+            ids.append(src["id"])
+        return ids
+
+    def _link_sources(self, c: Claim, origin: str, st: TeamState) -> None:
+        """A "source" claim is linked only to results its own specialist was shown; otherwise it
+        is labelled unsourced. Python never attaches a source the agent did not see."""
+        if c.evidence.type != "source":
+            st.claim_sources.pop(c.id, None)
+            return
+        detail = re.split(r"\s*\[provenance:", c.evidence.detail, flags=re.IGNORECASE)[0]
+        seen = (
+            {
+                x["id"]
+                for x in st.sources
+                if any(r.get("agent") == c.task_id for r in x["retrieved"])
+            }
+            if origin == "specialist"
+            else set()  # the baseline draft is written without tools: it cannot cite a result
+        )
+        cited = [
+            x for x in st.sources
+            if x["id"] in seen
+            and (re.search(rf"\b{x['id']}\b", detail) or (x["url"] and x["url"] in detail))
+        ]  # fmt: skip
+        st.claim_sources[c.id] = [x["id"] for x in cited]
+        refs = "; ".join(
+            f"{x['id']} = {x['title']} <{x['url'] or 'no URL returned'}>" for x in cited
+        )
+        c.evidence.detail = (
+            detail
+            + _PROVENANCE
+            + (refs or "no retrieved source matches this citation; treat as unsourced")
+            + "]"
+        )
+
+    def _cited_sources(self, final: FinalAnswer, st: TeamState) -> list[dict[str, Any]]:
+        """Sources linked to the claims the final answer cites, with the claims they support."""
+        used: dict[str, list[str]] = {}
+        for sent in final.answer + final.assumptions_section:
+            for cid in sent.claims:
+                for sid in st.claim_sources.get(cid, []):
+                    used.setdefault(sid, [])
+                    if cid not in used[sid]:
+                        used[sid].append(cid)
+        return [{**x, "supports": used[x["id"]]} for x in st.sources if x["id"] in used]
+
+    def _source_status(self, st: TeamState) -> dict[str, Any]:
+        state = "disabled" if not self.search.available else "retrieved" if st.sources else "none"
+        return {
+            "search": "enabled" if self.search.available else "disabled",
+            "sources_retrieved": len(st.sources),
+            "claims_with_sources": sorted(k for k, v in st.claim_sources.items() if v),
+            "unsourced_source_claims": sorted(k for k, v in st.claim_sources.items() if not v),
+            "note": SOURCE_NOTES[state],
+        }
+
     def _trail(self, st: TeamState, error: str | None = None) -> dict[str, Any]:
         trail = [
             {
@@ -1149,6 +1269,7 @@ class Pipeline:
                 "origin": r.origin,
                 "status": r.status,
                 "revisions": r.revisions,
+                "sources": st.claim_sources.get(cid, []),
                 "claim": r.claim.model_dump(),
                 "versions": [v.model_dump() for v in r.versions],
                 "events": r.events,
@@ -1192,13 +1313,21 @@ class Pipeline:
             "consistency_runs": st.consistency_runs,
             "writer_output": st.writer_output,
             "leak_check": st.leak_check,
+            "sources": st.sources,
+            "source_retrieval": self._source_status(st),
         }
 
 
-def render_text(final: FinalAnswer) -> str:
+def render_text(final: FinalAnswer, sources: list[dict[str, Any]] | None = None) -> str:
     text = " ".join(f"{s.sentence} [{', '.join(s.claims)}]" for s in final.answer)
     if final.assumptions_section:
         text += "\n\nAssumptions:\n" + "\n".join(
             f"- {s.sentence} [{', '.join(s.claims)}]" for s in final.assumptions_section
+        )
+    if text and sources:  # only sources the cited claims are linked to; never added otherwise
+        text += "\n\nSources:\n" + "\n".join(
+            f"- [{x['id']}] {x['title']} - {x['url'] or 'no URL returned'} "
+            f"(supports {', '.join(x['supports'])})"
+            for x in sources
         )
     return text or "No claims survived verification; see claim_trail and rejected_baseline_claims."
