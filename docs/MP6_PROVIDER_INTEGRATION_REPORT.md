@@ -2,6 +2,10 @@
 
 Date: 2026-11-28. Branch `hosted-provider-integration`. PR #7, open and **not merged**.
 
+> **Superseded in part by `docs/MP8_REMEDIATION_REPORT.md`:** defaults changed to 8,192 output
+> tokens and 120 calls per job; provider pinning, explicit reasoning, a seed, rejection of
+> empty/truncated output and of model mismatches were added; evaluations are closed-book only.
+
 **No live API was called.** No account, key or credit was created or bought, and nothing was
 deployed. `.env`, `.codex/`, `.claude/settings.json` and `results/` were not modified. `.env` was
 read for variable **names** only.

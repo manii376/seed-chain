@@ -285,8 +285,11 @@ See [.env.example](.env.example) for the full annotated list. The main ones:
 | `SEED_API_KEY` | empty | Bearer key A (empty for keyless local servers) |
 | `SEED_MODEL` | `qwen/qwen3-14b` | model name (all runtime roles and the baseline) |
 | `SEED_TEMPERATURE` | per prompt | overrides every prompt's temperature |
-| `SEED_MAX_TOKENS` | 2048 | max completion tokens per call |
-| `SEED_MAX_CALLS_PER_JOB` | 300 | hard budget per job |
+| `SEED_MAX_TOKENS` | 8192 | max output tokens per call (reasoning counts against it); a reply cut off at this limit fails the call |
+| `SEED_MAX_CALLS_PER_JOB` | 120 | budget per job; values above 120 are refused at startup |
+| `SEED_MODEL_SEED` | 1234 | OpenAI-standard `seed`, sent to every server (`none` to omit) |
+| `SEED_PROVIDER_ORDER` / `SEED_QUANTIZATIONS` / `SEED_ALLOW_FALLBACKS` | `deepinfra/fp8` / `fp8` / `false` | OpenRouter routing (sent only to openrouter.ai); `none` clears a list |
+| `SEED_REASONING` | `off` | OpenRouter reasoning: `off` sends `{"enabled": false}`; `minimal`/`low`/`medium`/`high` send `{"effort": ...}` |
 | `SEED_CONCURRENCY` | 4 | concurrent model calls / jobs |
 | `SEED_JOB_TIMEOUT_S` | 900 | per-job wall clock |
 | `SEED_SOLVE_WAIT_S` | 0 | wait for inline result before returning a handle |
@@ -297,7 +300,7 @@ See [.env.example](.env.example) for the full annotated list. The main ones:
 | `SEED_MAX_TRACE_BYTES` | 40000 | `trace` response budget before sections are paged (0 = off) |
 | `SEED_TRANSPORT` / `SEED_HOST` / `PORT` | `stdio` / `127.0.0.1` / 8000 | server transport, bind address, port (container: `streamable-http` / `0.0.0.0` / 8000) |
 | `SEED_TEAM_*`, `SEED_BASELINE_*` | fall back to `SEED_*` | evaluation arms (keep identical) |
-| `SEED_JUDGE_*` | OpenRouter, `google/gemini-3.8-flash`, **no key** | evaluation judge; needs its own `SEED_JUDGE_API_KEY` |
+| `SEED_JUDGE_*` | OpenRouter, `google/gemini-3.8-flash`, **no key**, `google-ai-studio`, reasoning `low`, 8192 tokens | evaluation judge; needs its own `SEED_JUDGE_API_KEY`; never inherits the application's key, routing, reasoning or budget |
 
 ## Known limitations
 

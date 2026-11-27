@@ -68,7 +68,8 @@ Public-endpoint controls, none of which needs authentication or blocks anyone by
 | Prompt length | `SEED_MAX_PROMPT_CHARS` | 20,000 characters | clear tool error, no job created |
 | Queue | 4 × `SEED_CONCURRENCY` jobs in the process | 16 | "server busy" tool error, no job created, quota not used |
 | Daily jobs | `SEED_MAX_JOBS_PER_DAY` (0 = off) | 100 per UTC day | plain-language tool error naming the reset time; `trace` polling is never counted |
-| Model calls per job | `SEED_MAX_CALLS_PER_JOB` | 300 | the team stops and discloses the baseline (`fallback`) |
+| Model calls per job | `SEED_MAX_CALLS_PER_JOB` | 120 (also the maximum: higher values are a startup error) | the team stops and discloses the baseline (`fallback`) |
+| Output per call | `SEED_MAX_TOKENS` | 8,192 tokens | a reply cut off at the limit, or with empty content, fails the call; it is never used as an answer |
 | Job wall clock | `SEED_JOB_TIMEOUT_S` | 900 s | job `failed` with its partial trace |
 | `trace` response size | `SEED_MAX_TRACE_BYTES` | 40,000 bytes | largest sections replaced by stubs; paged with `trace(job_id, section, page)`; views of finished jobs cached |
 | Idle event streams | GET `/mcp` | — | 405 (JSON responses never need the stream), so idle connections cannot pile up |
