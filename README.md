@@ -61,10 +61,16 @@ docker run --rm -p 8000:8000 -v seed-chain-data:/data \
   seed-chain                                   # MCP at http://<host>:8000/mcp
 ```
 
-The image runs `python -m seed_chain.server` as UID 10001 with `SEED_TRANSPORT=streamable-http`,
+The image runs `python -m seed_chain.entrypoint` as UID 10001 with `SEED_TRANSPORT=streamable-http`,
 `SEED_HOST=0.0.0.0`, `PORT=8000` (platforms may override `PORT`) and `SEED_DB_PATH=/data/seed_chain.db`.
-Mount a **persistent, writable block-storage volume** at `/data`, or job history is lost on every
-restart. Run exactly **one** instance per database and deploy stop-then-start. Provide model
+Mount a **persistent block-storage volume** at `/data`, or job history is lost on every
+restart.
+
+Some platforms, Railway included, mount volumes owned by root. There, start the container as root
+(on Railway: `RAILWAY_RUN_UID=0`). The entry point then gives `/data` to 10001 (that directory and
+its SQLite files only) and drops root permanently before the server starts. The server itself
+never runs as root. Railway settings are in [deployment plan §13](docs/MCP_DEPLOYMENT_PLAN.md);
+none of this has been run on Railway yet. Run exactly **one** instance per database and deploy stop-then-start. Provide model
 credentials only as runtime environment variables or platform secrets; the image contains none.
 Put TLS in front (platform edge or a reverse proxy) so judges connect to `https://<host>/mcp`.
 After each deploy, run `python scripts/mcp_smoke.py https://<host>/mcp` from another network

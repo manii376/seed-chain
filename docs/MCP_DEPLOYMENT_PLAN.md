@@ -1,6 +1,6 @@
 # MCP deployment plan — public judge endpoint
 
-Status (2026-11-27): **code-complete and container-ready, not deployed.** The container, HTTP
+Status (2026-11-28): **code-complete and container-ready for Railway (section 13), not deployed.** The container, HTTP
 tests and resource controls from section 11 are implemented on branch `mcp-deployability` (see
 `docs/MCP_DEPLOYABILITY_REPORT.md`). Nothing has been deployed, bought or configured. The
 requirements come from `docs/SEED_HACKATHON_COMPLIANCE.md`.
@@ -15,13 +15,13 @@ network, and independent of the developer laptop.
         │  HTTPS, no auth headers
         ▼
  TLS termination (platform edge, or Caddy on a VM)  ── public hostname, managed certificate
-        │  HTTP to the container, Host header preserved, SSE not buffered
+        │  HTTP to the container, Host header preserved (plain JSON responses, no SSE)
         ▼
  seed-chain container — ONE always-on instance
-   python -m seed_chain.server   (image env: SEED_TRANSPORT=streamable-http, SEED_HOST=0.0.0.0,
+   python -m seed_chain.entrypoint (image env: SEED_TRANSPORT=streamable-http, SEED_HOST=0.0.0.0,
                                   PORT=8000 or the platform's; path /mcp; stateless, JSON responses)
    ├── JobService: background asyncio job per solve/baseline call (queued → running → done)
-   ├── SQLite on a persistent volume  (/data/seed_chain_public.db)
+   ├── SQLite on a persistent volume  (/data/seed_chain.db, the image default)
    └── outbound HTTPS ──► hosted OpenAI-compatible model API  (key from the secret store)
                      └─► optional SearXNG (only if external sources are required)
 ```
@@ -38,11 +38,13 @@ current documentation before you choose; free tiers often fail 2–4.
 
 1. Runs a long-lived container or Python process (not per-request functions).
 2. **Always on**: no scale-to-zero or idle sleep during judging. A sleeping instance kills running
-   jobs; they are marked `interrupted: server restarted` on wake.
+   jobs; on wake they get status `interrupted` (with their `partial_result`).
 3. **CPU stays allocated between requests**, since background jobs run after the tool call returns.
 4. **Persistent block-storage disk** mounted at `/data` for SQLite (survives redeploys and
    restarts). Not NFS/SMB/object-storage mounts: SQLite's WAL needs reliable locking and shared
-   memory. It must be writable by UID 10001; the server exits with a one-line error if it is not.
+   memory. The server runs as UID 10001. A volume it cannot write is either repaired at startup
+   (container started as root, as on Railway with `RAILWAY_RUN_UID=0`: section 13) or refused
+   with a one-line error.
 4a. **Stop-then-start deploys** (never two instances on one database file): a new instance marks
    jobs it finds `queued`/`running` as `interrupted`.
 5. Public HTTPS with a stable hostname (a platform subdomain is fine) and automatic certificates.
@@ -135,7 +137,7 @@ or both, and the error would be a non-retried HTTP 400. If JSON mode is unsuppor
    - a hard spending limit;
    - rate limits that fit `SEED_CONCURRENCY`.
 4. Optional, only if web sources are needed: a reachable SearXNG instance with JSON output. That
-   is one more always-on service, and the code path has no test.
+   is one more always-on service; the client is tested only with mocked responses.
 5. Python dependencies from `pyproject.toml`: `mcp` (2.3.0 audited; pin it), `pydantic`, `httpx`,
    and `uvicorn` through `mcp`.
 
@@ -183,7 +185,7 @@ or both, and the error would be a non-retried HTTP 400. If JSON mode is unsuppor
 | `SEED_TRANSPORT` / `SEED_HOST` / `PORT` | set by the image | `streamable-http` / `0.0.0.0` / platform port |
 | `SEED_CONCURRENCY` | 2–4 | Section 6 |
 | `SEED_MAX_CALLS_PER_JOB` | 300 (default) | Per-job budget |
-| `SEED_DB_PATH` | `/data/seed_chain_public.db` | Persistent volume; new file, no development data |
+| `SEED_DB_PATH` | leave unset (image default `/data/seed_chain.db`) | Persistent volume; a fresh volume means no development data. The entry point repairs ownership only for this file name |
 | `SEED_SEARCH` | `none` unless SearXNG is deployed | — |
 | `SEED_LOG_LEVEL` | `INFO` | — |
 | `SEED_PRICE_IN_PER_MTOK` / `SEED_PRICE_OUT_PER_MTOK` | Provider prices | Cost per job in traces |
@@ -297,3 +299,70 @@ Owner decisions and actions:
   provider and restart. No code change is needed. Run a prompt from section 10 again.
 - **Spend runaway:** revoke the key at the provider. Jobs then fail with a clear `provider call
   failed (HTTP 401)` and the endpoint itself stays up.
+
+## 13. Railway deployment (prepared, not deployed)
+
+Railway is the recommended host (`docs/MP4_DEPLOYMENT_READINESS_AUDIT.md` section 7). None of this
+has been run on Railway. The Railway facts below come from Railway's documentation, read on
+2026-11-28: `docs.railway.com/reference/volumes`, `/guides/volumes`, `/reference/config-as-code`,
+`/guides/public-networking` and `/reference/healthchecks`.
+
+**Why the entry point exists.** Railway mounts volumes owned by `root`, and its documented fix for
+images with a non-root user is `RAILWAY_RUN_UID=0`, which starts the container as root. The image
+still declares `USER 10001`, and its command is `python -m seed_chain.entrypoint`:
+
+- **Started as 10001** (plain `docker run`, local development): the entry point changes nothing
+  and starts the server.
+- **Started as root** (Railway with `RAILWAY_RUN_UID=0`):
+  1. It refuses to start unless `/data` is a real directory: not a symlink, not missing.
+  2. It gives `/data` itself, and only the SQLite files directly inside it, to `10001:10001`,
+     with mode `0750`. It never recurses, follows symlinks or touches anything outside `/data`.
+  3. It drops to `10001:10001` with no supplementary groups.
+  4. It checks that root cannot be regained, then starts the server in the same process.
+- The server never runs as root. If any step fails, the container exits 1 with
+  `seed-chain: startup refused: <reason>`.
+
+Tested in CI on Linux (`tests/test_entrypoint.py`, and the container job's Railway-style steps), not
+on Railway.
+
+**Service settings (dashboard).** Railway's config-as-code files (`railway.json`/`railway.toml`)
+are deprecated in favour of its newer infrastructure-as-code, with legacy support until
+2027-01-01, so no such file is committed. Set these in the dashboard:
+
+| Setting | Value | Notes |
+|---|---|---|
+| Source | This GitHub repository, branch `main` | Railway always builds with the `Dockerfile` when one is present |
+| Volume | One volume mounted at **`/data`** | Hobby default 5 GB. One volume per service; volumes cannot be combined with replicas |
+| Replicas | **1** | Required: in-process jobs plus one SQLite file (section 1) |
+| Restart policy | On failure | The entry point and server exit non-zero only on real faults |
+| Healthcheck path | `/healthz` | Railway calls it only during a deploy, not continuously, with a 300 s default timeout. Requests come from `healthcheck.railway.app`; any Host is accepted on `0.0.0.0` |
+| Public networking | Generate a Railway domain | HTTPS with an automatic certificate. Judges use `https://<domain>/mcp` with no auth |
+| Port | Railway injects `PORT`; the server reads it | Do not set a different target port |
+| Deploys | Expect a short downtime per deploy | Railway never runs two deployments on one volume. Jobs running at the time become `interrupted` |
+
+**Variables.** Set as Railway service variables. Mark the key as a secret and never commit it.
+
+| Variable | Value |
+|---|---|
+| `RAILWAY_RUN_UID` | `0`: lets the entry point repair `/data`, then drop to 10001 |
+| `SEED_PROVIDER` | `openai` |
+| `SEED_BASE_URL` | the provider's `https://` base URL ending in `/v1` (never plain `http://`) |
+| `SEED_API_KEY` | the dedicated key with a provider-side hard spending limit (section 8) |
+| `SEED_MODEL` | the chosen model id |
+| `SEED_JSON_MODE` | `true` only if the provider supports `json_object` |
+| `SEED_CONCURRENCY` | 2–4, within the provider's rate limits |
+| `SEED_JOB_TIMEOUT_S` | from a measured real team job (section 7) |
+| `SEED_MAX_JOBS_PER_DAY` | `100` (the agreed global cap) |
+| `SEED_SEARCH` / `SEED_SEARCH_URL` | `none` / unset, unless a reachable SearXNG instance exists (`searxng` / its `https://` URL) |
+
+Leave `SEED_TRANSPORT`, `SEED_HOST`, `SEED_DB_PATH` and `PORT` unset: the image and Railway set them.
+
+**What has not been verified:**
+
+- that Railway's root start with `RAILWAY_RUN_UID=0` grants the `CHOWN`, `SETUID` and `SETGID`
+  capabilities the entry point needs. If it does not, the container exits with a clear
+  `startup refused` message rather than running as root;
+- the downtime per deploy;
+- reaching the endpoint from an outside network.
+
+Run `python scripts/mcp_smoke.py https://<domain>/mcp` after the first deploy.

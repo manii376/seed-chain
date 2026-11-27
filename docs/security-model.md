@@ -97,8 +97,26 @@ created before the lifecycle change are migrated in place on first open (job ids
   403 for a foreign `Origin`) only when the server is bound to `127.0.0.1`/`localhost`/`::1`. That
   is the right default for local development and the wrong one behind a proxy. The container sets
   `SEED_HOST=0.0.0.0`, which turns the check off; that is correct for a public server.
+- **Why no authentication, and why the provider key stays private.** The hackathon rules require
+  that judges connect with no login, key or token, so the MCP endpoint is open. That openness stops
+  at the server boundary. The upstream model key (`SEED_API_KEY`) is a server-side secret, used
+  only for outbound calls to `SEED_BASE_URL`, and never returned to MCP clients, logged or baked
+  into the image (see Credentials).
 - **Spending.** Anyone with the URL can start jobs. Protect the provider account with its own hard
-  spending limit and a dedicated API key; the in-app limits above only bound runaway use.
+  spending limit and a dedicated API key; the in-app limits above only bound runaway use. No
+  spending limit is configured yet: setting one with the provider is a deployment prerequisite.
+- **Container user and volumes.** The image runs as UID 10001. Platforms that mount volumes owned
+  by root (Railway) must start the container as root (`RAILWAY_RUN_UID=0`). The entry point
+  (`seed_chain/entrypoint.py`) then:
+  - refuses to start unless `/data` is a real directory, never following a symlink;
+  - changes ownership of `/data` and the SQLite files directly in it only, opening the directory
+    with `O_NOFOLLOW` and never recursing, and sets mode `0750`, never world-writable;
+  - drops to 10001:10001 with no supplementary groups;
+  - verifies that root cannot be regained, then starts the server.
+
+  No environment variable chooses what gets changed. Any failure stops startup with a one-line
+  reason. Started as 10001, it does nothing. Tested on Linux in CI (`tests/test_entrypoint.py` and
+  the container job), not yet on Railway.
 - **Search** (`SEED_SEARCH=searxng`) sends model-written queries, which may contain parts of the
   prompt, to the search backend and its upstream engines. It is off by default.
 - **Retention:** prompts and results stay in SQLite until you delete the file. Use a fresh
