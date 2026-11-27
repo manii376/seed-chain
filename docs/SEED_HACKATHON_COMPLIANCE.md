@@ -162,11 +162,19 @@ failed-job traces, queued state, payload size) and in deployment, not in the too
 
 ## 5. Model hosting
 
+> **Update 2026-11-28 (branch `hosted-provider-integration`):** the defaults now target OpenRouter
+> (`https://openrouter.ai/api/v1`, `qwen/qwen3-14b` for every runtime role and the baseline). The
+> evaluation judge is `google/gemini-3.8-flash` on its own key, `SEED_JUDGE_API_KEY`. Tavily web
+> search was added (`SEED_SEARCH=tavily`), and `seed-chain-preflight` is an offline configuration
+> check. **Implemented and mock-tested only.** No OpenRouter or Tavily request has been made, no
+> key exists, and the rows below stay NOT VERIFIED for live use. See
+> `docs/MP6_PROVIDER_INTEGRATION_REPORT.md`.
+
 | Requirement | Current implementation | Evidence in code | Status | Required action |
 |---|---|---|---|---|
 | Model reachable from a public server | Development only: Ollama + Qwen3:4B at `http://localhost:11434/v1`. | `.env` (ignored); `docs/REAL_MODEL_SMOKE_TEST.md` | NOT IMPLEMENTED | Option A below. |
 | Provider abstraction supports a hosted OpenAI-compatible API | `OpenAICompatibleProvider`: `POST {SEED_BASE_URL}/chat/completions`, bearer key, optional `response_format=json_object`, usage parsing. | `provider.py:69-141`; `config.py` | COMPLIANT | — |
-| Hosted provider tested | No hosted provider has been called (no paid calls allowed). | — | NOT VERIFIED | One owner-approved test job on the chosen model. |
+| Hosted provider tested | OpenRouter adapter behaviour is mock-tested (`tests/test_hosted_providers.py`); no live OpenRouter call has been made. | — | NOT VERIFIED | One owner-approved test job on `qwen/qwen3-14b` with key A. |
 | Model hosted in the same cloud (Option B) | None. | — | NOT IMPLEMENTED | Not recommended (see the deployment plan). |
 | Model capacity for the pipeline | Qwen3:4B on the laptop: 4,096-token context, ~17 tokens/s, JSON retries on planner and extractor, a 2,821.8 s team job. | `docs/REAL_MODEL_SMOKE_TEST.md` | NOT VERIFIED | Pick a model with a larger context window and reliable JSON output; measure one job. |
 

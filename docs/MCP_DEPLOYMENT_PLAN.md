@@ -171,9 +171,9 @@ or both, and the error would be a non-retried HTTP 400. If JSON mode is unsuppor
 | Variable | Value | Why |
 |---|---|---|
 | `SEED_PROVIDER` | `openai` | Hosted OpenAI-compatible API |
-| `SEED_BASE_URL` | Provider base URL ending in `/v1` | — |
-| `SEED_API_KEY` | From the secret store | — |
-| `SEED_MODEL` | The chosen model id | — |
+| `SEED_BASE_URL` | `https://openrouter.ai/api/v1` (the default) | OpenAI-compatible |
+| `SEED_API_KEY` | Key A from the secret store | Application key with its own credit limit (§14) |
+| `SEED_MODEL` | `qwen/qwen3-14b` (the default) | Every runtime role and the baseline |
 | `SEED_JSON_MODE` | `true` only if the provider supports `json_object` | Avoids HTTP 400 |
 | `SEED_MAX_TOKENS` | 2048–4096 | Room for JSON outputs |
 | `SEED_TIMEOUT_S` | 120 | Per call |
@@ -186,7 +186,7 @@ or both, and the error would be a non-retried HTTP 400. If JSON mode is unsuppor
 | `SEED_CONCURRENCY` | 2–4 | Section 6 |
 | `SEED_MAX_CALLS_PER_JOB` | 300 (default) | Per-job budget |
 | `SEED_DB_PATH` | leave unset (image default `/data/seed_chain.db`) | Persistent volume; a fresh volume means no development data. The entry point repairs ownership only for this file name |
-| `SEED_SEARCH` | `none` unless SearXNG is deployed | — |
+| `SEED_SEARCH` / `SEED_TAVILY_API_KEY` | `tavily` + key, or `none` | Tavily is hosted, so no extra service; SearXNG is still supported |
 | `SEED_LOG_LEVEL` | `INFO` | — |
 | `SEED_PRICE_IN_PER_MTOK` / `SEED_PRICE_OUT_PER_MTOK` | Provider prices | Cost per job in traces |
 
@@ -347,13 +347,13 @@ are deprecated in favour of its newer infrastructure-as-code, with legacy suppor
 | `RAILWAY_RUN_UID` | `0`: lets the entry point repair `/data`, then drop to 10001 |
 | `SEED_PROVIDER` | `openai` |
 | `SEED_BASE_URL` | the provider's `https://` base URL ending in `/v1` (never plain `http://`) |
-| `SEED_API_KEY` | the dedicated key with a provider-side hard spending limit (section 8) |
-| `SEED_MODEL` | the chosen model id |
+| `SEED_API_KEY` | key A, the dedicated application key with its own credit limit (§14) |
+| `SEED_MODEL` | `qwen/qwen3-14b` (default; may be left unset) |
 | `SEED_JSON_MODE` | `true` only if the provider supports `json_object` |
 | `SEED_CONCURRENCY` | 2–4, within the provider's rate limits |
 | `SEED_JOB_TIMEOUT_S` | from a measured real team job (section 7) |
 | `SEED_MAX_JOBS_PER_DAY` | `100` (the agreed global cap) |
-| `SEED_SEARCH` / `SEED_SEARCH_URL` | `none` / unset, unless a reachable SearXNG instance exists (`searxng` / its `https://` URL) |
+| `SEED_SEARCH` / `SEED_TAVILY_API_KEY` | `tavily` / the Tavily key (secret), or `none`. `searxng` + `SEED_SEARCH_URL` remains possible |
 
 Leave `SEED_TRANSPORT`, `SEED_HOST`, `SEED_DB_PATH` and `PORT` unset: the image and Railway set them.
 
@@ -366,3 +366,42 @@ Leave `SEED_TRANSPORT`, `SEED_HOST`, `SEED_DB_PATH` and `PORT` unset: the image 
 - reaching the endpoint from an outside network.
 
 Run `python scripts/mcp_smoke.py https://<domain>/mcp` after the first deploy.
+
+Before the first deploy, run `seed-chain-preflight --production` with the same variables. It
+makes no network call and prints no secret.
+
+## 14. OpenRouter keys and spending limits (proposed, not configured)
+
+Nothing below exists yet. No account, key or credit has been created or bought. The amounts
+are proposals awaiting explicit approval.
+
+| Key | Used by | Variable | Proposed credit limit |
+|---|---|---|---|
+| A: application | Every runtime role (planner, specialists, extractor, verifiers, writer) and the generalist baseline, on the server and in the evaluation team and baseline arms | `SEED_API_KEY` | **$4**, cumulative |
+| B: judge | Evaluation judges only (unsupported-claim and pairwise) | `SEED_JUDGE_API_KEY` | **$1**, cumulative |
+
+Dashboard steps (openrouter.ai, Settings → API Keys). Confirm the current screens before
+acting.
+
+1. Create key A, named for example `seed-chain-app`. Set its credit limit to $4, with no reset,
+   so the limit is cumulative.
+2. Create key B, named for example `seed-chain-judge`. Set its credit limit to $1, with no reset.
+3. In Credits, make sure **auto top-up or auto-recharge is off**, so the account balance is the
+   final ceiling.
+4. Put key A in the Railway service variables as `SEED_API_KEY`. Keep key B **only where
+   evaluations run**: the MCP server never calls a judge and does not need it.
+5. Never create or use a Management (provisioning) API key in this application. Never commit a
+   key, paste one into a prompt, or log one.
+
+Enforcement in code:
+
+- The judge never inherits `SEED_API_KEY` (`judge_from_env`).
+- The harness refuses a live judge whose key equals the team or baseline key.
+- The preflight flags a shared key.
+- A spent key fails with HTTP 402, reported as "insufficient credits or the key's credit limit is
+  reached". No substitute model or key is tried.
+
+**Tavily.** The free Researcher plan gives 1,000 API credits a month with no card. A basic search
+costs one credit; the adapter always uses basic depth and never asks for an LLM answer or raw page
+content. When credits run out, Tavily returns HTTP 432, and the job continues without search,
+with a recorded warning.
