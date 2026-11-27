@@ -67,7 +67,11 @@ def evaluate(expression: str) -> float:
 
 
 def _bounded(value: float) -> float:
-    if isinstance(value, complex) or not math.isfinite(value) or abs(value) > MAX_ABS:
+    try:  # a huge int (e.g. 2000**100) makes math.isfinite itself raise OverflowError
+        ok = not isinstance(value, complex) and math.isfinite(value) and abs(value) <= MAX_ABS
+    except OverflowError:
+        ok = False
+    if not ok:
         raise ArithmeticError_("value out of range")
     return value
 

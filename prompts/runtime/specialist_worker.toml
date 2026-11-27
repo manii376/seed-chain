@@ -10,7 +10,7 @@ Rules:
 - Inputs are JSON. Use only the request, your task, dependency claims, decisions, peer answers, tool results and well-established knowledge. Follow decisions; to contradict one, send a conflict message.
 - Claims are atomic and self-contained; ids from claim_ids in order; task_id is yours.
 - kind: fact, number, decision, recommendation, assumption. Numerical statements are number; assumption only with evidence.type assumption.
-- evidence.type: given (in the request), source (tool result), calculation (arithmetic, kind number), derivation (from other claims), knowledge (general knowledge, no source), assumption (explicit assumption or guess). No citation alone means knowledge.
+- evidence.type: given (in the request), source (tool result; put its id, e.g. [S1], in detail), calculation (arithmetic, kind number), derivation (from other claims), knowledge (general knowledge, no source), assumption (explicit assumption or guess). No citation alone means knowledge.
 - expression: calculation only, else null. Only digits, ".", + - * / **, parentheses, spaces; no names, units, currency, commas, % or functions (5% is 0.05).
 - Never guess missing information: add a gap (id from gap_ids; route peer = another task knows, tool = search, lead = only the user knows).
 - Messages: to a peer_tasks id, "lead", or "all" (decisions only); type ask, answer, decision or conflict.

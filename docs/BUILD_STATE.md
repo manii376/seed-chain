@@ -54,11 +54,21 @@ arithmetic → search → pipeline → store → server (JobService + MCP) → e
   - paired disclosure ratios;
   - `progress.running_arm` for hard-kill diagnostics.
 
+## MCP deployability (branch `mcp-deployability`, 2026-11-27)
+
+Container (`Dockerfile`, allowlist `.dockerignore`, `requirements.lock`, `mcp==2.3.0`), real
+Streamable HTTP integration tests and a CI container job, job lifecycle `queued`/`running`/
+`completed`/`failed`/`interrupted` with in-place SQLite migration, partial traces through MCP,
+rewritten tool descriptions, daily job / request-body / trace-size limits (`trace(job_id, section,
+page)` paging), source provenance for search results, `/healthz`, GET `/mcp` → 405, and fixes from
+an independent public-endpoint security review. Not publicly deployed. Report:
+`docs/MCP_DEPLOYABILITY_REPORT.md`.
+
 ## Remaining / next steps
 
 1. Run `seed-chain-eval` against real models (equal-model and David vs Goliath) and commit the raw results JSON.
 2. Measure per-agent JSON failure rates on 7B–14B models, then tune the prompts.
-3. Streamable-HTTP transport has not been exercised by an automated test (stdio and in-process have).
-4. The SearXNG search path is untested (no instance available).
+3. Public deployment: choose a host and a hosted model provider, set a provider spending limit, deploy, test from outside (see docs/MCP_DEPLOYMENT_PLAN.md).
+4. The SearXNG search path is tested only with a fake search tool and a mocked HTTP response (no real instance available).
 5. Open low-severity items in docs/security-review.md: L5 body size, L7 spelled-out numbers, L9 SHA pinning, L10 orphaned calls.
 6. Optional: dedupe overlapping baseline and specialist claims to cut calls.

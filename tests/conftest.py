@@ -1,11 +1,13 @@
 import asyncio
 
+import httpx
 import pytest
 
+from seed_chain import provider as prov
 from seed_chain.config import ModelConfig, Settings
 from seed_chain.mock import MockProvider
 from seed_chain.pipeline import Pipeline
-from seed_chain.provider import Runner
+from seed_chain.provider import OpenAICompatibleProvider, Runner
 
 
 def make_settings(**kw) -> Settings:
@@ -30,3 +32,16 @@ def solve():
         return asyncio.run(pipe.solve(prompt)), p
 
     return run
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    """provider(handler, base_url=..., **cfg): the real OpenAI-compatible adapter over an httpx
+    mock transport (no network)."""
+
+    def make(handler, base_url="http://x.test/v1", **cfg):
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(prov.httpx, "AsyncClient", lambda **kw: client)  # skips SSL setup
+        return OpenAICompatibleProvider(ModelConfig(base_url=base_url, **cfg), max_retries=0)
+
+    return make

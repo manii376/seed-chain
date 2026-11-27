@@ -56,10 +56,14 @@ class Completion:
     attempts: int = 1  # HTTP attempts inside the provider
 
 
+def _count(v: Any) -> int | None:
+    """A token count as reported, or None when absent or not a plain non-negative int."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
 def _nested_int(d: Any, outer: str, inner: str) -> int | None:
     v = d.get(outer) if isinstance(d, dict) else None
-    v = v.get(inner) if isinstance(v, dict) else None
-    return v if isinstance(v, int) and not isinstance(v, bool) else None
+    return _count(v.get(inner) if isinstance(v, dict) else None)
 
 
 class Provider(Protocol):
@@ -97,6 +101,10 @@ class OpenAICompatibleProvider:
                 r = await self._client.post(url, json=body, headers=headers)
             except httpx.HTTPError as e:
                 last = type(e).__name__
+            except Exception as e:  # e.g. InvalidURL, UnicodeError: the message may hold key/URL
+                raise ProviderError(
+                    f"{req.name}: provider call failed ({type(e).__name__})", attempts=attempt + 1
+                ) from None
             else:
                 if r.status_code == 200:
                     try:
@@ -107,14 +115,17 @@ class OpenAICompatibleProvider:
                         text = msg.get("content") or ""
                         if not isinstance(text, str):
                             raise TypeError("content is not a string")
-                        p_tok, c_tok = usage.get("prompt_tokens"), usage.get("completion_tokens")
+                        # lone surrogates would make every later trace() of the job unserialisable
+                        text = text.encode("utf-8", "replace").decode("utf-8")
+                        p_tok = _count(usage.get("prompt_tokens"))
+                        c_tok = _count(usage.get("completion_tokens"))
                         # Ollama/vLLM put thinking in a separate field; only its size is kept
-                        thinking = msg.get("reasoning", msg.get("reasoning_content"))
+                        thinking = msg.get("reasoning") or msg.get("reasoning_content")
                         finish = choice.get("finish_reason")
                         return Completion(
                             text,
-                            int(p_tok or 0),
-                            int(c_tok or 0),
+                            p_tok or 0,
+                            c_tok or 0,
                             usage_reported=p_tok is not None and c_tok is not None,
                             cached_tokens=_nested_int(
                                 usage, "prompt_tokens_details", "cached_tokens"
@@ -123,10 +134,17 @@ class OpenAICompatibleProvider:
                                 usage, "completion_tokens_details", "reasoning_tokens"
                             ),
                             reasoning_chars=len(thinking) if isinstance(thinking, str) else None,
-                            finish_reason=finish if isinstance(finish, str) else None,
+                            finish_reason=finish[:32] if isinstance(finish, str) else None,
                             attempts=attempt + 1,
                         )
-                    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                    except (
+                        ValueError,
+                        KeyError,
+                        IndexError,
+                        TypeError,
+                        AttributeError,
+                        RecursionError,
+                    ):
                         last = "malformed response"
                 else:
                     last = f"HTTP {r.status_code}"
@@ -144,6 +162,13 @@ class OpenAICompatibleProvider:
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not valid JSON")
+
+
+_DECODER = json.JSONDecoder(parse_constant=_reject_constant)  # no NaN / Infinity / -Infinity
+
+
 def extract_json(text: str) -> Any:
     """Parse the first JSON object in a model reply (tolerates code fences and leading prose)."""
     candidates = [m.group(1) for m in _FENCE.finditer(text)] + [text]
@@ -152,9 +177,11 @@ def extract_json(text: str) -> Any:
         if start < 0:
             continue
         try:
-            obj, _ = json.JSONDecoder().raw_decode(c[start:])
+            obj, _ = _DECODER.raw_decode(c[start:])
+            # must round-trip as strict UTF-8 JSON (no lone surrogates, no 1e999 -> inf)
+            json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
             return obj
-        except (json.JSONDecodeError, RecursionError):
+        except (ValueError, RecursionError):  # JSONDecodeError and UnicodeError are ValueErrors
             continue
     raise ValueError("no JSON object found in model output")
 

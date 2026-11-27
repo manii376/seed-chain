@@ -24,7 +24,7 @@ async def call(c, tool, **args):
 async def wait_done(c, job_id):
     for _ in range(300):
         t = await call(c, "trace", job_id=job_id)
-        if t.get("status") != "running":
+        if t.get("done"):
             return t
         await asyncio.sleep(0.02)
     raise AssertionError("job did not finish")
@@ -42,8 +42,8 @@ def test_solve_then_trace_completes():
         env = await call(c, "solve", prompt="Plan the batches.")
         return env, await wait_done(c, env["job_id"])
 
-    env, t = run_client(fn)
-    assert env["status"] == "running" and "poll" in env
+    env, t = run_client(fn, max_trace_bytes=0)  # reads events: no truncation
+    assert env["status"] == "queued" and env["done"] is False and "poll" in env
     assert t["status"] == "completed"
     assert t["result"]["final_answer"]["answer"]
     assert {e["stage"] for e in t["events"]} >= {"plan", "extract", "decide", "write"}
@@ -111,7 +111,7 @@ def test_jobs_are_isolated():
         )
         return await wait_done(c, a["job_id"]), await wait_done(c, b["job_id"])
 
-    ta, tb = run_client(fn, provider=echo)
+    ta, tb = run_client(fn, provider=echo, max_trace_bytes=0)
     assert ta["job_id"] != tb["job_id"]
     for mine, other, t in [("ALPHA", "BRAVO", ta), ("BRAVO", "ALPHA", tb)]:
         assert t["status"] == "completed"
