@@ -14,6 +14,7 @@ import random
 import re
 import subprocess  # noqa: S404 - only `git rev-parse HEAD`
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import mean
@@ -198,7 +199,14 @@ def write_atomic(path: Path, data: dict[str, Any]) -> None:
             json.dump(data, f, indent=2, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        for attempt in range(5):  # Windows: a reader holding the file open blocks replace
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.1 * 2**attempt)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -214,12 +222,46 @@ def resume_from(
         pm, rows = prior["metadata"], list(prior["rows"])
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise SystemExit(f"resume: cannot read checkpoint {path}: {e}") from e
-    for k in ("seed", "prompts_file", "mock", "arms", "judge"):
+    for k in ("seed", "prompts_file", "mock", "arms", "judge", "search", "git_commit"):
         if pm.get(k) != metadata[k]:
             raise SystemExit(f"resume: {k} differs from the checkpoint; start a fresh run")
+    names = list(metadata["arms"])
+    partial = (pm.get("progress") or {}).get("current_item")
+    try:
+        ok = all(_row_ok(r, names) for r in rows) and (
+            partial is None
+            or (
+                isinstance(partial.get("id"), str)
+                and isinstance(partial.get("arms"), dict)
+                and set(partial["arms"]) <= set(names)
+                and all(_arm_ok(a, n) for n, a in partial["arms"].items())
+            )
+        )
+        if not ok:
+            raise ValueError("unexpected structure")
+        summarise(rows, names)  # reused rows must carry every field the summary reads
+    except (ValueError, AttributeError, KeyError, TypeError) as e:
+        raise SystemExit(f"resume: checkpoint {path} is malformed; start a fresh run") from e
     if [r["id"] for r in rows] != [i["id"] for i in items][: len(rows)]:
         raise SystemExit("resume: completed items are not a prefix of this run's items")
-    return rows, (pm.get("progress") or {}).get("current_item")
+    return rows, partial
+
+
+def _arm_ok(arm: Any, name: str) -> bool:
+    return isinstance(arm, dict) and arm.get("arm") == name and "error" in arm
+
+
+def _row_ok(row: Any, names: list[str]) -> bool:
+    return (
+        isinstance(row, dict)
+        and isinstance(row.get("id"), str)
+        and isinstance(row.get("arms"), dict)
+        and list(row["arms"]) == names
+        and all(_arm_ok(a, n) for n, a in row["arms"].items())
+        and isinstance(row.get("pairwise"), list)
+        and [p.get("team_arm") for p in row["pairwise"]] == names[1:]  # one RNG draw each
+        and all(isinstance(p.get("positions"), dict) for p in row["pairwise"])
+    )
 
 
 # ---------------------------------------------------------------- run

@@ -206,3 +206,97 @@ def test_resume_refuses_mismatched_or_malformed_checkpoint(env, monkeypatch):
     swapped.write_text(json.dumps(snap), encoding="utf-8")
     with pytest.raises(SystemExit, match="not a prefix"):
         _main(env, "--seed", "1", "--resume", str(swapped))
+
+
+def _no_latency(summary):
+    return {
+        arm: {k: v for k, v in m.items() if k != "mean_latency_s"} for arm, m in summary.items()
+    }
+
+
+def test_hard_kill_after_baseline_resumes_without_repeating_calls(env, monkeypatch):
+    # A hard kill runs no handler: what survives is the last checkpoint, still "running".
+    snaps, real = {}, harness.write_atomic
+
+    def record(path, data):
+        snaps[data["metadata"]["progress"]["last_stage"]] = json.loads(json.dumps(data))
+        real(path, data)
+
+    monkeypatch.setattr(harness, "write_atomic", record)
+    assert _main(env, "--seed", "5") == 0
+    full = _load(_only(env))
+    on_disk = snaps[f"{full['metadata']['items'][0]}:baseline"]
+    assert on_disk["metadata"]["status"] == "running" and on_disk["rows"] == []
+    killed = env.parent / "killed.json"
+    killed.write_text(json.dumps(on_disk), encoding="utf-8")
+
+    monkeypatch.setattr(harness, "write_atomic", real)
+    calls = _spy_arms(monkeypatch)
+    out = env.parent / "resumed"
+    assert _main(out, "--seed", "5", "--resume", str(killed)) == 0
+    assert calls == [(0, "team"), (1, "baseline"), (1, "team")]  # baseline of item 1 not rerun
+    new = _load(_only(out))
+    assert new["metadata"]["status"] == "completed"
+    assert (
+        new["rows"][0]["arms"]["baseline"]
+        == on_disk["metadata"]["progress"]["current_item"]["arms"]["baseline"]
+    )
+    # Metrics after resuming equal an uninterrupted run (mock is deterministic; latency is not).
+    assert _no_latency(new["summary"]) == _no_latency(full["summary"])
+    assert new["disclosure"] == full["disclosure"]
+    pos = [[p["positions"] for p in r["pairwise"]] for r in new["rows"]]
+    assert pos == [[p["positions"] for p in r["pairwise"]] for r in full["rows"]]
+
+
+def test_kill_during_pairwise_reruns_only_the_judge(env, monkeypatch):
+    real_pw = harness.pairwise
+
+    async def boom(*a, **k):
+        raise asyncio.CancelledError("stopped in judge")
+
+    monkeypatch.setattr(harness, "pairwise", boom)
+    with pytest.raises(asyncio.CancelledError):
+        _main(env, "--limit", "1")
+    old = _only(env)
+    assert list(_load(old)["metadata"]["progress"]["current_item"]["arms"]) == ["baseline", "team"]
+    monkeypatch.setattr(harness, "pairwise", real_pw)
+    calls = _spy_arms(monkeypatch)
+    assert _main(env, "--limit", "1", "--resume", str(old)) == 0
+    assert calls == []
+    new = _load(next(p for p in env.glob("*.json") if p != old))
+    assert new["metadata"]["status"] == "completed" and len(new["rows"][0]["pairwise"]) == 1
+
+
+def test_resume_refuses_other_code_version_and_malformed_rows(env, monkeypatch):
+    assert _main(env) == 0
+    good = _only(env)
+    monkeypatch.setattr(harness, "git_commit", lambda: "different")
+    with pytest.raises(SystemExit, match="git_commit differs"):
+        _main(env, "--resume", str(good))
+    monkeypatch.undo()
+    monkeypatch.chdir(env.parent)
+    for k in list(os.environ):
+        if k.startswith("SEED_"):
+            monkeypatch.delenv(k)
+    snap = _load(good)
+    del snap["rows"][0]["arms"]["team"]
+    broken = env / "missing-arm.json"
+    broken.write_text(json.dumps(snap), encoding="utf-8")
+    with pytest.raises(SystemExit, match="malformed"):
+        _main(env, "--resume", str(broken))
+
+
+def test_replace_retries_when_windows_holds_the_file(env, monkeypatch, capsys):
+    real, n = os.replace, {"calls": 0}
+
+    def locked_twice(src, dst):
+        n["calls"] += 1
+        if n["calls"] in (1, 2):
+            raise PermissionError("in use by another process")
+        real(src, dst)
+
+    monkeypatch.setattr(harness.os, "replace", locked_twice)
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    assert _main(env) == 0
+    assert "checkpoint write failed" not in capsys.readouterr().err
+    assert _load(_only(env))["metadata"]["status"] == "completed"
