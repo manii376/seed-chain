@@ -16,6 +16,7 @@ from seed_chain.mock import MockProvider
 from seed_chain.pipeline import STAGES, Pipeline
 from seed_chain.provider import (
     Completion,
+    IncompleteOutput,
     LLMRequest,
     OpenAICompatibleProvider,
     ProviderError,
@@ -309,8 +310,14 @@ def test_reported_reasoning_tokens_are_captured():
         "usage": {"prompt_tokens": 5, "completion_tokens": 9,
                   "completion_tokens_details": {"reasoning_tokens": 7}},
     }  # fmt: skip
-    c = asyncio.run(_http(payload).complete(REQ))
+    # MP8 (H1): a reply cut off at max_tokens is rejected, but what it reported is still kept
+    with pytest.raises(IncompleteOutput) as e:
+        asyncio.run(_http(payload).complete(REQ))
+    c = e.value.completion
     assert (c.reasoning_tokens, c.reasoning_chars, c.finish_reason) == (7, None, "length")
+    payload["choices"][0]["finish_reason"] = "stop"
+    c = asyncio.run(_http(payload).complete(REQ))
+    assert (c.reasoning_tokens, c.text) == (7, "hi")
 
 
 def test_provider_error_is_logged_with_its_transport_attempts(monkeypatch):

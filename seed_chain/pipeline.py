@@ -54,6 +54,20 @@ STAGES = (
 
 _PROVENANCE = " [provenance: "  # Python-written suffix on a "source" claim's evidence.detail
 _WEB_URL = re.compile(r"https?://[^\s<>()\[\]\"'`]+", re.IGNORECASE)
+
+
+def cited_urls(text: str) -> set[str]:
+    """Whole URLs written in `text`, each as written and without trailing sentence punctuation.
+    Matching is by equality only: https://e.test/p is not cited by https://e.test/page, by
+    https://e.test/p?q=1, or by a URL that merely contains it (https://x.test/?u=https://e.test/p).
+    """
+    out = set()
+    for m in _WEB_URL.finditer(text):
+        out.add(m.group(0))
+        out.add(m.group(0).rstrip(".,;:!?"))
+    return out
+
+
 SOURCE_NOTES = {
     "disabled": "External search is disabled on this server, so no source titles or URLs exist. "
     "Each claim's evidence says whether it came from the request (given), a checked calculation, "
@@ -1182,7 +1196,7 @@ class Pipeline:
         u = self.r.usage.report()
         u["model"] = self.r.cfg.model
         u["estimated_cost_usd"] = self.r.cost_usd()
-        u["reported_cost_usd"] = self.r.reported_cost_usd()  # provider-reported, when available
+        u.update(self.r.reported_cost())  # provider-reported; complete or explicitly not
         return u
 
     # ---------------- provenance
@@ -1228,10 +1242,11 @@ class Pipeline:
             if origin == "specialist"
             else set()  # the baseline draft is written without tools: it cannot cite a result
         )
+        urls = cited_urls(detail)
         cited = [
             x for x in st.sources
             if x["id"] in seen
-            and (re.search(rf"\b{x['id']}\b", detail) or (x["url"] and x["url"] in detail))
+            and (re.search(rf"\b{x['id']}\b", detail) or (x["url"] and x["url"] in urls))
         ]  # fmt: skip
         st.claim_sources[c.id] = [x["id"] for x in cited]
         refs = "; ".join(

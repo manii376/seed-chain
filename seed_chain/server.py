@@ -298,7 +298,10 @@ def main() -> None:
             parser.error(f"PORT must be an integer from 1 to 65535, got {raw!r}")
     if not 0 < args.port < 65536:
         parser.error(f"port must be an integer from 1 to 65535, got {args.port}")
-    settings = load_settings()
+    try:
+        settings = load_settings()
+    except ValueError as e:  # a bad SEED_* value, e.g. SEED_MAX_CALLS_PER_JOB above 120
+        parser.error(str(e).splitlines()[0])
     logging.basicConfig(
         level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s %(message)s"
     )

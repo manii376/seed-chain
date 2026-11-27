@@ -23,9 +23,26 @@ M = TypeVar("M", bound=BaseModel)
 
 
 class ProviderError(RuntimeError):
-    def __init__(self, message: str, attempts: int | None = None) -> None:
+    kind = "provider_error"
+
+    def __init__(
+        self, message: str, attempts: int | None = None, completion: Completion | None = None
+    ) -> None:
         super().__init__(message)
         self.attempts = attempts  # HTTP attempts made, when known
+        self.completion = completion  # what a rejected reply reported (usage, model), if any
+
+
+class IncompleteOutput(ProviderError):
+    """The reply had no usable answer: empty, null or missing content, or cut off at max_tokens."""
+
+    kind = "incomplete_output"
+
+
+class ModelMismatch(ProviderError):
+    """The provider did not report, or reported a different, model or pinned provider."""
+
+    kind = "model_mismatch"
 
 
 class BudgetExceeded(RuntimeError):  # deliberately not a ProviderError: never swallowed per step
@@ -55,7 +72,9 @@ class Completion:
     finish_reason: str | None = None
     attempts: int = 1  # HTTP attempts inside the provider
     response_model: str | None = None  # the model id the provider says it used (never substituted)
-    cost: float | None = None  # provider-reported charge for this call (OpenRouter usage.cost)
+    cost: float | None = None  # provider-reported charge, summed over every attempt of this call
+    response_provider: str | None = None  # OpenRouter: the upstream provider that served it
+    routing: dict[str, Any] | None = None  # the routing/reasoning actually sent (None: not sent)
 
 
 def _count(v: Any) -> int | None:
@@ -109,6 +128,37 @@ class OpenAICompatibleProvider:
         self.max_retries = max_retries
         self._client = httpx.AsyncClient(timeout=cfg.timeout_s)
 
+    def openrouter_fields(self) -> dict[str, Any] | None:
+        """Routing and reasoning for OpenRouter; None for any other server (documented: they are
+        OpenRouter-specific, so a local Ollama or vLLM never receives them)."""
+        c = self.cfg
+        if not c.is_openrouter:
+            return None
+        provider: dict[str, Any] = {
+            "allow_fallbacks": c.allow_fallbacks,
+            "require_parameters": True,
+        }
+        if c.provider_order:
+            provider["order"] = list(c.provider_order)
+        if c.quantizations:
+            provider["quantizations"] = list(c.quantizations)
+        off = c.reasoning in ("off", "none")
+        reasoning = {"enabled": False} if off else {"effort": c.reasoning}
+        return {"provider": provider, "reasoning": reasoning}
+
+    def _check_identity(self, model: Any, served_by: Any) -> str | None:
+        """Why this reply cannot be attributed to the configured model and pinned provider."""
+        if isinstance(model, str) and model:
+            if not model_matches(self.cfg.model, model):
+                return f"requested model {self.cfg.model!r} but the reply names {model[:100]!r}"
+        elif self.cfg.is_openrouter:  # OpenRouter always names the model: absence is a fault
+            return "the reply did not name the model that produced it"
+        if self.cfg.is_openrouter and self.cfg.provider_order and isinstance(served_by, str):
+            pinned = {_norm(s.split("/")[0]) for s in self.cfg.provider_order}
+            if _norm(served_by) not in pinned:
+                return f"served by {served_by[:60]!r}, not the pinned {sorted(pinned)}"
+        return None
+
     async def complete(self, req: LLMRequest) -> Completion:
         body: dict[str, Any] = {
             "model": self.cfg.model,
@@ -119,20 +169,28 @@ class OpenAICompatibleProvider:
             "temperature": req.temperature,
             "max_tokens": req.max_tokens,
         }
+        if self.cfg.seed is not None:
+            body["seed"] = self.cfg.seed
         if req.json_mode and self.cfg.json_mode:
             body["response_format"] = {"type": "json_object"}
+        routing = self.openrouter_fields()
+        if routing:
+            body.update(routing)
         headers = {"Content-Type": "application/json"}
         if key := self.cfg.api_key.get_secret_value():
             headers["Authorization"] = f"Bearer {key}"
         url = self.cfg.base_url.rstrip("/") + "/chat/completions"
         last = "no attempt"
         attempt = 0
+        # usage over every attempt of this call: a rejected 200 reply is still billed
+        billed = {"prompt": 0, "completion": 0, "cost": 0.0, "usage_ok": True, "cost_ok": True}
         for attempt in range(self.max_retries + 1):
             wait: float | None = None
             try:
                 r = await self._client.post(url, json=body, headers=headers)
             except httpx.HTTPError as e:
                 last = type(e).__name__
+                billed["cost_ok"] = False  # a timed-out request may still have been billed
             except Exception as e:  # e.g. InvalidURL, UnicodeError: the message may hold key/URL
                 raise ProviderError(
                     f"{req.name}: provider call failed ({type(e).__name__})", attempts=attempt + 1
@@ -140,45 +198,13 @@ class OpenAICompatibleProvider:
             else:
                 if r.status_code == 200:
                     try:
-                        data = r.json()
-                        usage = data.get("usage") or {}
-                        choice = data["choices"][0]
-                        msg = choice["message"]
-                        text = msg.get("content") or ""
-                        if not isinstance(text, str):
-                            raise TypeError("content is not a string")
-                        # lone surrogates would make every later trace() of the job unserialisable
-                        text = text.encode("utf-8", "replace").decode("utf-8")
-                        p_tok = _count(usage.get("prompt_tokens"))
-                        c_tok = _count(usage.get("completion_tokens"))
-                        # Ollama/vLLM put thinking in a separate field; only its size is kept
-                        thinking = msg.get("reasoning") or msg.get("reasoning_content")
-                        finish = choice.get("finish_reason")
-                        err = choice.get("error")
-                        if finish == "error" or err:  # OpenRouter: provider failure inside a 200
-                            code = err.get("code") if isinstance(err, dict) else None
-                            code = code if isinstance(code, int) else "?"
-                            raise _ErrorIn200(f"provider error inside a 200 response (code {code})")
-                        model = data.get("model")
-                        return Completion(
-                            text,
-                            p_tok or 0,
-                            c_tok or 0,
-                            usage_reported=p_tok is not None and c_tok is not None,
-                            cached_tokens=_nested_int(
-                                usage, "prompt_tokens_details", "cached_tokens"
-                            ),
-                            reasoning_tokens=_nested_int(
-                                usage, "completion_tokens_details", "reasoning_tokens"
-                            ),
-                            reasoning_chars=len(thinking) if isinstance(thinking, str) else None,
-                            finish_reason=finish[:32] if isinstance(finish, str) else None,
-                            attempts=attempt + 1,
-                            response_model=model[:100] if isinstance(model, str) else None,
-                            cost=_cost(usage.get("cost")),
-                        )
-                    except _ErrorIn200 as e:
+                        return self._parse(r.json(), attempt + 1, billed, routing)
+                    except _Retry as e:
                         last = str(e)
+                    except ProviderError as e:  # rejected for good: retrying cannot fix it
+                        raise type(e)(
+                            f"{req.name}: {e}", attempts=attempt + 1, completion=e.completion
+                        ) from None
                     except (
                         ValueError,
                         KeyError,
@@ -201,11 +227,111 @@ class OpenAICompatibleProvider:
                     break  # client error: retrying will not help (and never log the body/key)
             if attempt < self.max_retries:
                 await asyncio.sleep(min(2**attempt, 8) if wait is None else wait)
-        raise ProviderError(f"{req.name}: provider call failed ({last})", attempts=attempt + 1)
+        err = IncompleteOutput if last.startswith("no usable answer") else ProviderError
+        raise err(
+            f"{req.name}: provider call failed ({last})",
+            attempts=attempt + 1,
+            completion=_billed_completion(billed, attempt + 1, routing),
+        )
+
+    def _parse(
+        self, data: Any, attempts: int, billed: dict[str, Any], routing: dict[str, Any] | None
+    ) -> Completion:
+        """One 200 reply -> Completion, or _Retry (another attempt may fix it), IncompleteOutput
+        or ModelMismatch (final). Usage and cost are added to `billed` before any check."""
+        usage = data.get("usage") or {}
+        if not isinstance(usage, dict):
+            raise TypeError("usage is not an object")
+        p_tok, c_tok = _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens"))
+        if p_tok is None or c_tok is None:
+            billed["usage_ok"] = False
+        billed["prompt"] += p_tok or 0
+        billed["completion"] += c_tok or 0
+        cost = _cost(usage.get("cost"))
+        if cost is None:
+            billed["cost_ok"] = False
+        else:
+            billed["cost"] += cost
+        choice = data["choices"][0]
+        msg = choice["message"]
+        finish = choice.get("finish_reason")
+        err = choice.get("error")
+        if finish == "error" or err:  # OpenRouter: provider failure inside a 200
+            code = err.get("code") if isinstance(err, dict) else None
+            code = code if isinstance(code, int) else "?"
+            raise _Retry(f"provider error inside a 200 response (code {code})")
+        raw = msg.get("content")
+        if raw is not None and not isinstance(raw, str):
+            raise TypeError("content is not a string")
+        model, served_by = data.get("model"), data.get("provider")
+        # lone surrogates would make every later trace() of the job unserialisable
+        text = (raw or "").encode("utf-8", "replace").decode("utf-8")
+        # Ollama/vLLM put thinking in a separate field; only its size is kept
+        thinking = msg.get("reasoning") or msg.get("reasoning_content")
+        c = Completion(
+            text,
+            billed["prompt"],
+            billed["completion"],
+            usage_reported=billed["usage_ok"],
+            cached_tokens=_nested_int(usage, "prompt_tokens_details", "cached_tokens"),
+            reasoning_tokens=_nested_int(usage, "completion_tokens_details", "reasoning_tokens"),
+            reasoning_chars=len(thinking) if isinstance(thinking, str) else None,
+            finish_reason=finish[:32] if isinstance(finish, str) else None,
+            attempts=attempts,
+            response_model=model[:100] if isinstance(model, str) else None,
+            cost=round(billed["cost"], 10) if billed["cost_ok"] else None,
+            response_provider=served_by[:60] if isinstance(served_by, str) else None,
+            routing=routing,
+        )
+        if finish == "length":  # cut off: the same request would be cut off again, so no retry
+            raise IncompleteOutput(
+                f"no usable answer: output truncated at max_tokens={self.cfg.max_tokens} "
+                f"(finish_reason=length, {len(text)} chars discarded)",
+                completion=c,
+            )
+        if why := self._check_identity(model, served_by):
+            raise ModelMismatch(why, completion=c)
+        if not text.strip():
+            what = "null or missing content" if raw is None else "empty content"
+            raise _Retry(f"no usable answer: {what}")
+        return c
 
 
-class _ErrorIn200(Exception):
-    pass
+def _norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+_SNAPSHOT = re.compile(r"-(\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{2})")
+
+
+def model_matches(requested: str, returned: str) -> bool:
+    """Exact id, or the same id plus only a dated snapshot suffix (OpenRouter reports permaslugs
+    such as qwen/qwen3-14b-04-28 or google/gemini-3.8-flash-20260902). Nothing else passes:
+    qwen/qwen3-8b, qwen/qwen3-14b-instruct and qwen/qwen3-14b:free are all mismatches."""
+    if returned == requested:
+        return True
+    return returned.startswith(requested) and bool(_SNAPSHOT.fullmatch(returned[len(requested) :]))
+
+
+def _billed_completion(
+    billed: dict[str, Any], attempts: int, routing: dict[str, Any] | None
+) -> Completion | None:
+    """Usage of 200 replies that were all rejected, so a failed call still reports its spend."""
+    if not (billed["prompt"] or billed["completion"] or billed["cost"]):
+        return None
+    return Completion(
+        "",
+        billed["prompt"],
+        billed["completion"],
+        usage_reported=billed["usage_ok"],
+        attempts=attempts,
+        cost=round(billed["cost"], 10) if billed["cost_ok"] else None,
+        routing=routing,
+    )
+
+
+class _Retry(Exception):
+    """A 200 reply that another attempt may fix (an error inside the reply, empty content)."""
 
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
@@ -298,12 +424,22 @@ class Runner:
             try:
                 c = await self.provider.complete(req)
             except ProviderError as e:
-                rec.update(latency_s=round(time.perf_counter() - t0, 3), prompt_tokens=None,
-                           completion_tokens=None, total_tokens=None,
-                           transport_attempts=e.attempts)  # fmt: skip
+                rec["latency_s"] = round(time.perf_counter() - t0, 3)
+                rec["failure"] = e.kind
+                if e.completion is not None:  # a rejected reply: record what it reported and cost
+                    self._record(rec, e.completion)
+                else:
+                    rec.update(prompt_tokens=None, completion_tokens=None, total_tokens=None,
+                               cost_reported=None)  # fmt: skip
+                rec["transport_attempts"] = e.attempts
                 self._settle(rec, "provider_error", str(e))
                 raise
             rec["latency_s"] = round(time.perf_counter() - t0, 3)
+        self._record(rec, c)
+        log.debug("call %s ok (%d+%d tokens)", name, c.prompt_tokens, c.completion_tokens)
+        return c.text, rec
+
+    def _record(self, rec: dict[str, Any], c: Completion) -> None:
         self.usage.prompt_tokens += c.prompt_tokens
         self.usage.completion_tokens += c.completion_tokens
         if not c.usage_reported:
@@ -319,13 +455,17 @@ class Runner:
             finish_reason=c.finish_reason,
             transport_attempts=c.attempts,
             response_model=c.response_model,
+            response_provider=c.response_provider,
+            routing=c.routing,
             cost_reported=c.cost,
         )
-        log.debug("call %s ok (%d+%d tokens)", name, c.prompt_tokens, c.completion_tokens)
-        return c.text, rec
 
     async def text(self, name: str, variables: dict[str, str]) -> str:
         text, rec = await self._call(name, variables, json_mode=False)
+        if not text.strip():  # any provider (mock included): an empty answer is never a success
+            rec["failure"] = IncompleteOutput.kind
+            self._settle(rec, "provider_error", f"{name}: no usable answer: empty content")
+            raise IncompleteOutput(f"{name}: no usable answer: empty content", attempts=1)
         self._settle(rec, "ok")
         return text.strip()
 
@@ -364,13 +504,22 @@ class Runner:
             + self.usage.completion_tokens * self.cfg.price_out_per_mtok
         ) / 1e6
 
+    def reported_cost(self) -> dict[str, Any]:
+        """Provider-reported charges over every call, failed ones included. `reported_cost_usd`
+        is the total only when every call reported a charge; otherwise it is None and
+        `reported_cost_known_usd` is a lower bound over the calls that did."""
+        costs = [c.get("cost_reported") for c in self.usage.call_log]
+        known = [c for c in costs if c is not None]
+        complete = bool(costs) and len(known) == len(costs)
+        return {
+            "reported_cost_usd": round(sum(known), 10) if complete else None,
+            "reported_cost_known_usd": round(sum(known), 10) if known else None,
+            "reported_cost_complete": complete,
+            "calls_without_reported_cost": len(costs) - len(known),
+        }
+
     def reported_cost_usd(self) -> float | None:
-        """Sum of provider-reported charges; None unless every answered call reported one."""
-        answered = [c for c in self.usage.call_log if c["outcome"] != "provider_error"]
-        costs = [c.get("cost_reported") for c in answered]
-        if not answered or any(c is None for c in costs):
-            return None
-        return round(sum(costs), 8)
+        return self.reported_cost()["reported_cost_usd"]
 
 
 def make_provider(cfg: ModelConfig, max_retries: int = 2) -> Provider:
