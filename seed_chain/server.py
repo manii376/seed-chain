@@ -178,7 +178,10 @@ class JobService:
     def trace(self, job_id: str, section_name: str | None = None, page: int = 1) -> dict[str, Any]:
         if not isinstance(job_id, str) or not 10 <= len(job_id) <= 64:
             return {"error": UNKNOWN_JOB}
-        key = (job_id, section_name or None, page)
+        section_name = section_name or None
+        if section_name is None:
+            page = 1  # page only applies to a section; otherwise page=2..N would all miss the cache
+        key = (job_id, section_name, page)
         if (hit := self._views.get(key)) is not None:
             self._views.move_to_end(key)
             return hit
@@ -189,7 +192,8 @@ class JobService:
             out = section(job, section_name, page, self.s.max_trace_bytes)
         else:
             out = bounded(job, self.s.max_trace_bytes)
-        if job["done"]:
+        # bad section/page replies must not evict real views (a job's own "error" field is fine)
+        if job["done"] and not (section_name and "error" in out):
             self._views[key] = out
             if len(self._views) > 64:
                 self._views.popitem(last=False)
@@ -317,6 +321,7 @@ def main() -> None:
         port=args.port,
         log_level=settings.log_level.lower(),
         timeout_graceful_shutdown=2,  # platforms SIGKILL ~5-10 s after SIGTERM
+        limit_concurrency=64,  # caps open connections (each may buffer a request body); 503 above
     )
     uvicorn.Server(config).run()
 

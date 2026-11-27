@@ -108,6 +108,17 @@ def test_trace_caches_views_of_done_jobs_only():
     assert len(svc._views) == 2  # unknown ids are not cached
 
 
+def test_trace_cache_ignores_page_without_section_and_skips_errors():
+    svc = JobService(make_settings(), provider=MockProvider(), store=Store(":memory:"))
+    jid = svc.store.create("solve", "p")
+    svc.store.finish(jid, {"answer": "ok"})
+    whole = svc.trace(jid)
+    assert all(svc.trace(jid, None, p) is whole for p in (2, 3, 999))
+    assert "error" in svc.trace(jid, "no_such_section", 1)
+    assert "error" in svc.trace(jid, "events", 99)
+    assert list(svc._views) == [(jid, None, 1)]
+
+
 def test_trace_cache_is_a_bounded_lru():
     svc = JobService(make_settings(), provider=MockProvider(), store=Store(":memory:"))
     ids = [svc.store.create("baseline", "p") for _ in range(66)]

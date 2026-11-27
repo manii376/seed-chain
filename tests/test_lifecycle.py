@@ -265,6 +265,21 @@ def test_service_daily_limit_and_lone_surrogate_create_no_job():
     assert svc.store._db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
 
 
+def test_queue_capacity_rejects_without_consuming_the_daily_quota():
+    async def run():
+        svc = JobService(make_settings(concurrency=1, max_jobs_per_day=10, solve_wait_s=0),
+                         provider=MockProvider(), store=Store(":memory:"))  # fmt: skip
+        outs = [await svc.start("baseline", "p") for _ in range(5)]  # no await yields: 5 in flight
+        await asyncio.gather(*list(svc._tasks))
+        return svc, outs, await svc.start("baseline", "p")
+
+    svc, outs, after = asyncio.run(run())
+    assert all("job_id" in o for o in outs[:4])  # capacity is 4 x concurrency
+    assert outs[4] == {"error": "server busy: too many queued jobs, retry later"}
+    assert "job_id" in after  # capacity frees up once jobs finish
+    assert svc.store._db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 5
+
+
 # ---------------------------------------------------------------- config
 
 
