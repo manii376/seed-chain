@@ -43,6 +43,17 @@ ABLATIONS = {
     "no_revision",
     "no_leak_check",
 }
+# Stage status values: completed | partial (some units failed) | failed (error recorded; any
+# recovery is named) | skipped (ablated or nothing to do; reason given) | not_executed (the job
+# stopped before reaching it) | incomplete (started but never finished).
+STAGES = (
+    "plan", "draft", "extract", "specialists", "communication", "verification",
+    "consistency", "revision", "write", "number_check", "leak_check",
+)  # fmt: skip
+
+
+def _rollup(total: int, failed: int) -> str:
+    return "completed" if not failed else "failed" if failed >= total else "partial"
 
 
 class InputError(ValueError):
@@ -308,6 +319,7 @@ class Pipeline:
         self._next_claim = 1
         self._baseline = ""
         self._next_gap = 1
+        self._state: TeamState | None = None
 
     def emit(self, stage: str, **payload: Any) -> None:
         self._emit(stage, payload)
@@ -329,7 +341,7 @@ class Pipeline:
         return {
             "mode": "baseline",
             "answer": answer,
-            "usage": self._usage(),
+            "usage": self.usage_report(),
             "latency_s": round(time.perf_counter() - t0, 3),
         }
 
@@ -338,12 +350,14 @@ class Pipeline:
     async def solve(self, prompt: str) -> dict[str, Any]:
         prompt = self.check_prompt(prompt)
         t0 = time.perf_counter()
-        st = TeamState()
+        st = self._state = TeamState()
         tools = ["calculator", "none"] + (["search"] if self.search.available else [])
+        self._stage(st, "draft", "running")
         plan, baseline = await asyncio.gather(
             self._plan(prompt, tools, st),
             self.r.text("generalist_answer", {"prompt": wrap_data(prompt)}),
         )  # a failing baseline call fails the job: there is nothing to fall back to
+        self._stage(st, "draft", "completed", chars=len(baseline))
         self._baseline = baseline
         self.emit("plan", plan=plan.model_dump())
         self.emit("baseline", chars=len(baseline))
@@ -356,6 +370,9 @@ class Pipeline:
             await self._extract(baseline, plan, st)
             if "no_specialists" not in self.ab:
                 await self._specialists(prompt, plan, st)
+            else:
+                self._stage(st, "specialists", "skipped", reason="ablated: no_specialists")
+                self._stage(st, "communication", "skipped", reason="no specialists")
             await self._verify_and_decide(prompt, plan, st)
             final, removed = await self._write(prompt, st)  # only BudgetExceeded escapes _write
         except (ProviderError, BudgetExceeded) as e:
@@ -368,8 +385,8 @@ class Pipeline:
                 "fallback": {"used": "baseline", "reason": str(e)},
                 "final_answer": None,
                 "final_text": baseline,
-                **self._trail(st),
-                "usage": self._usage(),
+                **self._trail(st, error=str(e)),
+                "usage": self.usage_report(),
                 "latency_s": round(time.perf_counter() - t0, 3),
             }
         return {
@@ -380,13 +397,14 @@ class Pipeline:
             "final_text": render_text(final),
             "removed_sentences": removed,
             **self._trail(st),
-            "usage": self._usage(),
+            "usage": self.usage_report(),
             "latency_s": round(time.perf_counter() - t0, 3),
         }
 
     # ---------------- step 1: plan
 
     async def _plan(self, prompt: str, tools: list[str], st: TeamState) -> Plan:
+        self._stage(st, "plan", "running")
         try:
             plan = await self.r.json(
                 "lead_planner",
@@ -397,6 +415,7 @@ class Pipeline:
                 },
                 Plan,
             )
+            st.planner_output = plan.model_dump()  # as returned, before Python trims it
             tasks = plan.tasks[: self.s.max_tasks]
             keep = {t.id for t in tasks}
             for t in tasks:
@@ -404,9 +423,11 @@ class Pipeline:
                 t.tools = [x for x in t.tools if x in tools] or ["none"]
             plan.tasks = tasks
             topo_layers(tasks)
+            self._stage(st, "plan", "completed", tasks=len(tasks))
             return plan
         except (ProviderError, ValueError, ValidationError) as e:
             st.warnings.append(f"planner fallback: {e}")
+            self._stage(st, "plan", "failed", error=str(e), recovery="single-task plan")
             return single_task_plan(prompt, tools)
 
     # ---------------- claim admission
@@ -457,6 +478,7 @@ class Pipeline:
     # ---------------- step 3: extraction
 
     async def _extract(self, baseline: str, plan: Plan, st: TeamState) -> None:
+        self._stage(st, "extract", "running")
         try:
             cl = await self.r.json(
                 "claim_extractor",
@@ -468,14 +490,23 @@ class Pipeline:
             )
         except ProviderError as e:
             st.warnings.append(f"claim extraction failed: {e}")
+            self._stage(st, "extract", "failed", error=str(e))
             return
+        st.extractor_output = cl.model_dump()
         claims = self._admit(cl.claims, "baseline", st, plan, force_task=None)
+        self._stage(st, "extract", "completed", returned=len(cl.claims), admitted=len(claims))
         self.emit("extract", claims=[c.model_dump() for c in claims])
 
     # ---------------- steps 4-5: specialists and communication
 
     async def _run_specialist(
-        self, prompt: str, plan: Plan, task: Task, st: TeamState, peer_answers: list[dict[str, str]]
+        self,
+        prompt: str,
+        plan: Plan,
+        task: Task,
+        st: TeamState,
+        peer_answers: list[dict[str, str]],
+        run: str = "initial",
     ) -> tuple[list[Gap], list[Message]]:
         deps = [
             {"id": r.claim.id, "text": r.claim.text}
@@ -489,23 +520,26 @@ class Pipeline:
             except Exception as e:  # noqa: BLE001 - search is optional; never fatal
                 st.warnings.append(f"search failed for {task.id}: {type(e).__name__}")
         idx = [t.id for t in plan.tasks].index(task.id) + 1
-        out = await self.r.json(
-            "specialist_worker",
-            {
-                "prompt": wrap_data(prompt),
-                "task_json": task.model_dump(),
-                "dependency_claims_json": deps,
-                "decisions_json": st.decisions,
-                "peer_answers_json": peer_answers,
-                "tool_results": wrap_data(tool_results),
-                # id hints only: Python renumbers every admitted claim and gap to keep ids unique
-                "claim_ids": [f"C{idx * 100 + i}" for i in range(1, 21)],
-                "gap_ids": [f"G{idx * 10 + i}" for i in range(1, 6)],
-                "peer_tasks": [{"id": t.id, "goal": t.goal} for t in plan.tasks if t.id != task.id],
-            },
-            SpecialistOutput,
-        )
-        self._admit(out.claims, "specialist", st, plan, force_task=task.id)
+        variables = {
+            "prompt": wrap_data(prompt),
+            "task_json": task.model_dump(),
+            "dependency_claims_json": deps,
+            "decisions_json": st.decisions,
+            "peer_answers_json": peer_answers,
+            "tool_results": wrap_data(tool_results),
+            # id hints only: Python renumbers every admitted claim and gap to keep ids unique
+            "claim_ids": [f"C{idx * 100 + i}" for i in range(1, 21)],
+            "gap_ids": [f"G{idx * 10 + i}" for i in range(1, 6)],
+            "peer_tasks": [{"id": t.id, "goal": t.goal} for t in plan.tasks if t.id != task.id],
+        }
+        try:
+            out = await self.r.json("specialist_worker", variables, SpecialistOutput)
+        except ProviderError as e:
+            st.specialist_runs.append(
+                {"task_id": task.id, "run": run, "status": "failed", "error": str(e)}
+            )
+            raise
+        admitted = self._admit(out.claims, "specialist", st, plan, force_task=task.id)
         gaps: list[Gap] = []
         for g in out.gaps[:5]:
             try:
@@ -533,9 +567,15 @@ class Pipeline:
                 st.conflicts.append(
                     {"source": "message", "from": msg.from_, "to": msg.to, "reason": msg.body}
                 )
+        st.specialist_runs.append(
+            {"task_id": task.id, "run": run, "status": "completed", "output": out.model_dump(),
+             "admitted_claims": [c.id for c in admitted], "gaps": [g.id for g in gaps],
+             "messages": len(msgs)}
+        )  # fmt: skip
         return gaps, msgs
 
     async def _specialists(self, prompt: str, plan: Plan, st: TeamState) -> None:
+        self._stage(st, "specialists", "running")
         layers = topo_layers(plan.tasks)
         pending: dict[str, list[Gap | Message]] = {}
         for layer in layers:
@@ -554,12 +594,19 @@ class Pipeline:
                 gaps, msgs = res
                 pending[t.id] = [*gaps, *[m for m in msgs if m.type == "ask"]]
         self.emit("specialists", claims=sum(r.origin == "specialist" for r in st.records.values()))
+        runs = [r for r in st.specialist_runs if r["run"] == "initial"]
+        failed = sum(r["status"] == "failed" for r in runs)
+        self._stage(st, "specialists", _rollup(len(runs), failed), tasks=len(runs), failed=failed)
         if "no_communication" in self.ab or self.s.communication_rounds < 1:
             st.open_gaps += [x for items in pending.values() for x in items if isinstance(x, Gap)]
+            why = "ablated: no_communication" if "no_communication" in self.ab else "0 rounds"
+            self._stage(st, "communication", "skipped", reason=why)
             return
         # One bounded communication round: route every ask/GAP, then re-run askers that got answers.
         answers: dict[str, list[dict[str, str]]] = {}
         jobs = [(asker, item) for asker, items in pending.items() for item in items]
+        if jobs:
+            self._stage(st, "communication", "running")
         routed = await asyncio.gather(*(self._route(prompt, plan, a, i, st) for a, i in jobs))
         for (asker, item), answer in zip(jobs, routed, strict=True):
             question = item.question if isinstance(item, Gap) else item.body
@@ -569,6 +616,7 @@ class Pipeline:
                 continue
             answers.setdefault(asker, []).append({"question": question, **answer})
         self.emit("communication", routed=len(jobs), answered=sum(len(v) for v in answers.values()))
+        rerun_failed = 0
         for asker, peer_answers in answers.items():
             task = next(t for t in plan.tasks if t.id == asker)
             # re-run replaces the asker's unverified claims; its new GAPs stay open (not routed again)
@@ -582,13 +630,22 @@ class Pipeline:
             st.messages = [m for m in st.messages if m.from_ != asker]
             st.conflicts = [c for c in st.conflicts if c.get("from") != asker]
             try:
-                gaps, _ = await self._run_specialist(prompt, plan, task, st, peer_answers)
+                gaps, _ = await self._run_specialist(prompt, plan, task, st, peer_answers, "rerun")
             except BudgetExceeded:
                 raise
             except ProviderError as e:
                 st.warnings.append(f"specialist re-run {asker} failed: {e}")
+                rerun_failed += 1
                 continue
             st.open_gaps += gaps
+        if not jobs:
+            self._stage(st, "communication", "skipped", reason="no gaps or questions to route")
+        else:
+            self._stage(
+                st, "communication", "partial" if rerun_failed else "completed",
+                routed=len(jobs), answered=sum(len(v) for v in answers.values()),
+                reruns=len(answers), rerun_failed=rerun_failed,
+            )  # fmt: skip
 
     async def _route(
         self, prompt: str, plan: Plan, asker: str, item: Gap | Message, st: TeamState
@@ -668,6 +725,7 @@ class Pipeline:
             q.claim_id = c.id
             if not question_leaks(q, c, prompt):
                 break
+            rec.log("question_rejected", question=q.model_dump(), reason="question leaks the claim")
         else:
             rec.log("verify", outcome="question_leak", question=q.question if q else None)
             return {
@@ -758,12 +816,16 @@ class Pipeline:
                 "reason": "verification error",
             }
 
-    async def _consistency(self, st: TeamState, focus: set[str]) -> set[str]:
+    async def _consistency(self, st: TeamState, focus: set[str], rnd: int = 0) -> set[str]:
         if "no_consistency" in self.ab:
             return set()
         live = [r.claim for r in st.records.values() if r.status not in ("rejected",)]
         if len(live) < 2 and not st.decisions:
+            st.consistency_runs.append(
+                {"round": rnd, "status": "skipped", "reason": "fewer than 2 live claims"}
+            )
             return set()
+        self._stage(st, "consistency", "running")
         decisions = [{"id": f"D{i + 1}", "text": d} for i, d in enumerate(st.decisions)]
         try:
             rep = await self.r.json(
@@ -776,6 +838,8 @@ class Pipeline:
             )
         except ProviderError as e:
             st.warnings.append(f"consistency check failed: {e}")
+            st.consistency_runs.append({"round": rnd, "status": "failed", "error": str(e)})
+            self._consistency_stage(st)
             return set()
         flagged: set[str] = set()
         for conf in rep.conflicts:
@@ -784,18 +848,35 @@ class Pipeline:
                 continue
             st.conflicts.append({"source": "checker", "claims": ids, "reason": conf.reason})
             flagged |= set(ids) & focus
+        st.consistency_runs.append(
+            {"round": rnd, "status": "completed",
+             "conflicts": [c.model_dump() for c in rep.conflicts], "flagged": sorted(flagged)}
+        )  # fmt: skip
+        self._consistency_stage(st)
         self.emit("consistency", conflicts=len(rep.conflicts))
         return flagged
+
+    def _consistency_stage(self, st: TeamState) -> None:
+        """Status over the checks run so far (set after each, so a later stop keeps it)."""
+        ran = [r for r in st.consistency_runs if r["status"] != "skipped"]
+        bad = sum(r["status"] == "failed" for r in ran)
+        self._stage(st, "consistency", _rollup(len(ran), bad), checks=len(ran), failed=bad)
 
     async def _verify_and_decide(self, prompt: str, plan: Plan, st: TeamState) -> None:
         pending = [cid for cid, r in st.records.items() if r.status == "pending"]
         max_rounds = 0 if "no_revision" in self.ab else min(self.s.max_revisions, 2)
+        verified = errors = rounds = attempts = revised_ok = revise_errors = 0
+        if pending:
+            self._stage(st, "verification", "running")
         for rnd in range(max_rounds + 1):
             if not pending:
                 break
+            rounds += 1
             recs = [st.records[cid] for cid in pending]
             results = await asyncio.gather(*(self._verify_safe(prompt, plan, r) for r in recs))
-            conflicted = await self._consistency(st, set(pending))
+            verified += len(results)
+            errors += sum(r["reason"] == "verification error" for r in results)
+            conflicted = await self._consistency(st, set(pending), rnd)
             to_revise: list[tuple[ClaimRecord, str]] = []
             for rec, res in zip(recs, results, strict=True):
                 status, reason = decide(
@@ -823,18 +904,42 @@ class Pipeline:
                     rec.status = status
             self.emit("decide", round=rnd, revise=len(to_revise))
             pending = []
+            if to_revise:
+                self._stage(st, "revision", "running")
             revised = await asyncio.gather(
                 *(self._revise(prompt, rec, why) for rec, why in to_revise)
             )
-            for (rec, _), ok in zip(to_revise, revised, strict=True):
-                if ok:
+            for (rec, _), outcome in zip(to_revise, revised, strict=True):
+                attempts += 1
+                if outcome == "ok":
+                    revised_ok += 1
                     pending.append(rec.claim.id)
                 else:
+                    revise_errors += outcome == "error"
                     rec.status = "rejected"
                     rec.log("decision", status="rejected", reason="revision failed")
+            if to_revise:  # settled now, so a stop in a later round does not mark it failed
+                self._stage(st, "revision", _rollup(attempts, revise_errors), attempts=attempts,
+                            revised=revised_ok, errors=revise_errors)  # fmt: skip
         self._propagate(st)
+        if "no_verification" in self.ab:
+            self._stage(st, "verification", "skipped", reason="ablated: no_verification")
+        elif not verified:
+            self._stage(st, "verification", "skipped", reason="no claims to verify")
+        else:
+            self._stage(st, "verification", _rollup(verified, errors), claims=verified,
+                        errors=errors, rounds=rounds)  # fmt: skip
+        if "no_consistency" in self.ab:
+            self._stage(st, "consistency", "skipped", reason="ablated: no_consistency")
+        elif all(r["status"] == "skipped" for r in st.consistency_runs):
+            self._stage(st, "consistency", "skipped", reason="fewer than 2 live claims")
+        if not attempts:
+            why = "ablated: no_revision" if "no_revision" in self.ab else "no claim needed revision"
+            self._stage(st, "revision", "skipped", reason=why)
 
-    async def _revise(self, prompt: str, rec: ClaimRecord, problem: str) -> bool:
+    async def _revise(
+        self, prompt: str, rec: ClaimRecord, problem: str
+    ) -> str:  # 'ok' | 'invalid' | 'error'
         old = rec.claim
         try:
             new = await self.r.json(
@@ -846,19 +951,20 @@ class Pipeline:
                 },
                 RevisionOutput,
             )
-        except ProviderError:
-            return False
+        except ProviderError as e:
+            rec.log("revision", outcome="error", reason=str(e))
+            return "error"
         item, notes = repair_claim({**new.claims[0], "id": old.id, "task_id": old.task_id})
         try:
             new = Claim.model_validate(item)
         except ValidationError as e:
             rec.log("revision", outcome="invalid", reason=str(e).splitlines()[0])
-            return False
+            return "invalid"
         if notes:
             rec.log("revision", repaired=notes)
         if normalise(new.text) == normalise(old.text):
             rec.log("revision", outcome="invalid", reason="text unchanged")
-            return False
+            return "invalid"
         new.evidence.depends_on = [
             d for d in new.evidence.depends_on if d in old.evidence.depends_on
         ]
@@ -866,8 +972,8 @@ class Pipeline:
         rec.claim = new
         rec.versions.append(new.model_copy(deep=True))
         rec.status = "pending"
-        rec.log("revision", round=rec.revisions, text=new.text)
-        return True
+        rec.log("revision", outcome="ok", round=rec.revisions, text=new.text)
+        return "ok"
 
     def _propagate(self, st: TeamState) -> None:
         """Accepted claims that depend on rejected/assumption claims cannot stay accepted."""
@@ -893,7 +999,10 @@ class Pipeline:
         approved = {cid: r.claim for cid, r in st.records.items() if r.status == "accepted"}
         assumed = {cid: r.claim for cid, r in st.records.items() if r.status == "assumption"}
         if not approved and not assumed:
+            for name in ("write", "number_check", "leak_check"):
+                self._stage(st, name, "skipped", reason="no accepted or assumption claims")
             return FinalAnswer(answer=[], assumptions_section=[]), []
+        self._stage(st, "write", "running")
         try:
             fa = await self.r.json(
                 "closed_book_writer",
@@ -904,8 +1013,12 @@ class Pipeline:
                 },
                 FinalAnswer,
             )
+            st.writer_output = fa.model_dump()  # as written, before citation/number/leak filters
+            self._stage(st, "write", "completed",
+                        sentences=len(fa.answer) + len(fa.assumptions_section))  # fmt: skip
         except ProviderError as e:
             st.warnings.append(f"writer failed, using claim-per-sentence writer: {e}")
+            self._stage(st, "write", "failed", error=str(e), recovery="claim-per-sentence writer")
             fa = FinalAnswer(
                 answer=[Sentence(sentence=c.text, claims=[k]) for k, c in approved.items()],
                 assumptions_section=[
@@ -945,7 +1058,13 @@ class Pipeline:
                 removed.append(
                     {"sentence": s.sentence, "reason": "number not present in cited claims"}
                 )
+        self._stage(st, "number_check", "completed", checked=len(items), removed=keep.count(False))
+        if "no_leak_check" in self.ab:
+            self._stage(st, "leak_check", "skipped", reason="ablated: no_leak_check")
+        elif not any(keep):
+            self._stage(st, "leak_check", "skipped", reason="no sentences left to check")
         if "no_leak_check" not in self.ab and any(keep):
+            self._stage(st, "leak_check", "running")
             payload = [
                 {
                     "index": i,
@@ -961,6 +1080,9 @@ class Pipeline:
             try:
                 rep = await self.r.json("leak_checker", {"items_json": payload}, LeakReport)
                 verdicts = {r.index: r for r in rep.results}
+                unanswered = [p["index"] for p in payload if p["index"] not in verdicts]
+                st.leak_check = {"results": [r.model_dump() for r in rep.results],
+                                 "unanswered": unanswered}  # fmt: skip
                 for p in payload:
                     r = verdicts.get(p["index"])
                     if r is None or not r.supported:  # only explicitly supported sentences survive
@@ -968,8 +1090,13 @@ class Pipeline:
                         removed.append(
                             {"sentence": p["sentence"], "reason": r.reason if r else "not checked"}
                         )
+                self._stage(st, "leak_check", "completed", checked=len(payload),
+                            withheld=sum(not keep[p["index"]] for p in payload),
+                            unanswered=len(unanswered))  # fmt: skip
             except ProviderError as e:  # unchecked sentences never survive
                 st.warnings.append(f"leak checker failed; all sentences withheld: {e}")
+                self._stage(st, "leak_check", "failed", error=str(e),
+                            recovery="all sentences withheld")  # fmt: skip
                 for p in payload:
                     keep[p["index"]] = False
                     removed.append({"sentence": p["sentence"], "reason": "leak check unavailable"})
@@ -987,13 +1114,35 @@ class Pipeline:
 
     # ---------------- output
 
-    def _usage(self) -> dict[str, Any]:
-        u = self.r.usage.model_dump()
+    def _stage(self, st: TeamState, name: str, status: str, **detail: Any) -> None:
+        st.stages[name] = {"status": status, **detail}
+
+    def _stages(self, st: TeamState, error: str | None = None) -> dict[str, dict[str, Any]]:
+        out = {}
+        for name in STAGES:
+            s = dict(st.stages.get(name, {"status": "not_executed"}))
+            if s["status"] == "running":  # the job stopped while this stage was in progress
+                s = {"status": "failed", "error": error} if error else {"status": "incomplete"}
+            out[name] = s
+        return out
+
+    def partial_trace(self, error: str | None = None) -> dict[str, Any]:
+        """What an unfinished solve() recorded. Stages it never reached are `not_executed`; a
+        stage it was still in is `failed` (with `error`), or `incomplete` if no error is given."""
+        st = self._state or TeamState()
+        return {
+            "mode": "solve",
+            "baseline_answer": self._baseline or None,
+            **self._trail(st, error),
+        }
+
+    def usage_report(self) -> dict[str, Any]:
+        u = self.r.usage.report()
         u["model"] = self.r.cfg.model
         u["estimated_cost_usd"] = self.r.cost_usd()
         return u
 
-    def _trail(self, st: TeamState) -> dict[str, Any]:
+    def _trail(self, st: TeamState, error: str | None = None) -> dict[str, Any]:
         trail = [
             {
                 "id": cid,
@@ -1036,6 +1185,13 @@ class Pipeline:
             "decisions": st.decisions,
             "conflicts": st.conflicts,
             "warnings": st.warnings,
+            "stages": self._stages(st, error),
+            "planner_output": st.planner_output,
+            "extractor_output": st.extractor_output,
+            "specialist_runs": st.specialist_runs,
+            "consistency_runs": st.consistency_runs,
+            "writer_output": st.writer_output,
+            "leak_check": st.leak_check,
         }
 
 

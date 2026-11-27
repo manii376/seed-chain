@@ -29,7 +29,7 @@ arithmetic → search → pipeline → store → server (JobService + MCP) → e
 | Evaluation harness, 8 public benchmark prompts, ablations, judges | done, mock dry-run only |
 | Security audit + fixes | done (docs/security-review.md) |
 | Tests | 165 passed (`pytest -q`), ruff check/format clean |
-| Real-model runs | **NOT done**: needs an API key (none in environment) |
+| Real-model runs | 1-item smoke test with local qwen3:4b (docs/REAL_MODEL_SMOKE_TEST.md); no benchmark yet |
 
 ## Prompt schema update (branch `prompt-schema-update`, 2026-11-26)
 
@@ -42,6 +42,17 @@ arithmetic → search → pipeline → store → server (JobService + MCP) → e
 - All 14 prompts were updated; test cases now live in `inputs_json`.
 - Details are in docs/decisions.md ("Schema update") and docs/architecture.md.
 - Status: on the branch, pushed, **not merged**. It needs review before merging into main.
+
+## Evaluation checkpointing and observability (2026-11-27)
+
+- PR #2 (merged): the results file is a checkpoint, written atomically after every arm and item. Runs can be continued with `--resume`.
+- Branch `evaluation-observability`:
+  - full team trace and per-stage status in each result row;
+  - per-call and per-agent usage (`call_log`, `per_agent`);
+  - explicit judge statuses (a failure is never 0, a tie or a loss);
+  - stage-aware metrics;
+  - paired disclosure ratios;
+  - `progress.running_arm` for hard-kill diagnostics.
 
 ## Remaining / next steps
 
