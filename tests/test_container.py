@@ -54,7 +54,7 @@ def test_runs_as_non_root_without_volume_and_with_exec_form_cmd():
     assert users and users[-1].split(":")[0] == "10001"
     assert not any(k == "VOLUME" for k, _ in ins)
     cmds = [a for k, a in ins if k == "CMD"]
-    assert len(cmds) == 1 and json.loads(cmds[0]) == ["python", "-m", "seed_chain.server"]
+    assert len(cmds) == 1 and json.loads(cmds[0]) == ["python", "-m", "seed_chain.entrypoint"]
     assert not any(k == "ENTRYPOINT" for k, _ in ins)
     assert any(k == "RUN" and "useradd --uid 10001" in a for k, a in ins)
     copies = [a for k, a in ins if k == "COPY"]

@@ -36,4 +36,7 @@ ENV PYTHONPATH=/app \
 EXPOSE 8000
 USER 10001:10001
 # Exec form: python is PID 1 and receives SIGTERM directly (uvicorn shuts down gracefully).
-CMD ["python", "-m", "seed_chain.server"]
+# seed_chain.entrypoint starts the server unchanged as 10001. Only if the platform starts the
+# container as root (Railway: RAILWAY_RUN_UID=0, because its volumes are root-owned) does it first
+# give /data to 10001:10001 and drop root for good before the server starts.
+CMD ["python", "-m", "seed_chain.entrypoint"]
