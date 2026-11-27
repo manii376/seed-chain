@@ -8,12 +8,18 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field, SecretStr
 
+# Hosted defaults: OpenRouter (OpenAI-compatible). Team and baseline share one model so that
+# comparisons are fair; the evaluation judge is a different model on its own key.
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_MODEL = "qwen/qwen3-14b"
+DEFAULT_JUDGE_MODEL = "google/gemini-3.8-flash"
+
 
 class ModelConfig(BaseModel):
     provider: str = "openai"  # "openai" (any OpenAI-compatible API) or "mock"
-    base_url: str = "https://api.openai.com/v1"
+    base_url: str = OPENROUTER_BASE_URL
     api_key: SecretStr = SecretStr("")
-    model: str = "gpt-4o-mini"
+    model: str = DEFAULT_MODEL
     temperature: float | None = None  # None -> each prompt's suggested temperature
     max_tokens: int = 2048
     timeout_s: float = 120.0
@@ -38,8 +44,9 @@ class Settings(BaseModel):
     db_path: str = "seed_chain.db"
     job_timeout_s: float = 900.0
     solve_wait_s: float = 0.0  # how long solve/baseline wait before returning a job handle
-    search: str = "none"  # "none" | "searxng"
-    search_url: str = ""
+    search: str = "none"  # "none" | "searxng" | "tavily"
+    search_url: str = ""  # SearXNG base URL (searxng only)
+    search_api_key: SecretStr = SecretStr("")  # SEED_TAVILY_API_KEY (tavily only); server-side
     log_level: str = "INFO"
 
 
@@ -102,6 +109,17 @@ def model_from_env(prefix: str = "SEED_", fallback: ModelConfig | None = None) -
     return ModelConfig.model_validate(base)
 
 
+def judge_from_env(default: ModelConfig) -> ModelConfig:
+    """The evaluation judge: SEED_JUDGE_* over `default`, but with its own defaults (OpenRouter,
+    DEFAULT_JUDGE_MODEL) and never the application's key: it gets SEED_JUDGE_API_KEY or nothing,
+    so judge spending stays on its own key and limit."""
+    base = default.model_copy(
+        update={"model": DEFAULT_JUDGE_MODEL, "base_url": OPENROUTER_BASE_URL,
+                "api_key": SecretStr("")}
+    )  # fmt: skip
+    return model_from_env("SEED_JUDGE_", fallback=base)
+
+
 def load_settings() -> Settings:
     load_dotenv()
     env = os.environ
@@ -129,6 +147,8 @@ def load_settings() -> Settings:
     }.items():
         if env.get(key):
             setattr(s, field, env[key])
+    if env.get("SEED_TAVILY_API_KEY"):
+        s.search_api_key = SecretStr(env["SEED_TAVILY_API_KEY"])
     if env.get("SEED_JOB_TIMEOUT_S"):
         s.job_timeout_s = float(env["SEED_JOB_TIMEOUT_S"])
     if env.get("SEED_SOLVE_WAIT_S"):

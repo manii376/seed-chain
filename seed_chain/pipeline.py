@@ -1182,6 +1182,7 @@ class Pipeline:
         u = self.r.usage.report()
         u["model"] = self.r.cfg.model
         u["estimated_cost_usd"] = self.r.cost_usd()
+        u["reported_cost_usd"] = self.r.reported_cost_usd()  # provider-reported, when available
         return u
 
     # ---------------- provenance
@@ -1204,6 +1205,8 @@ class Pipeline:
             if src is None:
                 src = {"id": f"S{len(st.sources) + 1}", "title": title, "url": url,
                        "snippet": r.snippet, "retrieved": []}  # fmt: skip
+                if meta := getattr(r, "meta", None):  # provider metadata as returned (e.g. score)
+                    src["meta"] = meta
                 st.sources.append(src)
             src["retrieved"].append({**retrieval, "query": query[:300]})
             ids.append(src["id"])

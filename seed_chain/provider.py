@@ -54,11 +54,42 @@ class Completion:
     reasoning_chars: int | None = None  # size of a separate thinking field (never answer text)
     finish_reason: str | None = None
     attempts: int = 1  # HTTP attempts inside the provider
+    response_model: str | None = None  # the model id the provider says it used (never substituted)
+    cost: float | None = None  # provider-reported charge for this call (OpenRouter usage.cost)
 
 
 def _count(v: Any) -> int | None:
     """A token count as reported, or None when absent or not a plain non-negative int."""
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _cost(v: Any) -> float | None:
+    ok = isinstance(v, int | float) and not isinstance(v, bool) and v >= 0 and v != float("inf")
+    return float(v) if ok else None
+
+
+# Plain-language reasons for status codes (OpenRouter's documented meanings; generic elsewhere).
+# Response bodies are never read on error, so nothing the upstream echoes can leak.
+HTTP_REASONS = {
+    400: "bad request (invalid parameters or an unknown model id)",
+    401: "authentication failed: check the API key",
+    402: "insufficient credits or the key's credit limit is reached",
+    403: "forbidden (permissions, guardrail or moderation)",
+    404: "not found: check the base URL and model id",
+    408: "the provider timed out",
+    429: "rate limited",
+    502: "the model is down or returned an invalid response",
+    503: "no provider is available for this model",
+}
+MAX_RETRY_AFTER_S = 30.0
+
+
+def _retry_after(r: httpx.Response) -> float | None:
+    try:
+        v = float(r.headers.get("retry-after", ""))
+    except ValueError:
+        return None
+    return min(v, MAX_RETRY_AFTER_S) if v >= 0 else None
 
 
 def _nested_int(d: Any, outer: str, inner: str) -> int | None:
@@ -97,6 +128,7 @@ class OpenAICompatibleProvider:
         last = "no attempt"
         attempt = 0
         for attempt in range(self.max_retries + 1):
+            wait: float | None = None
             try:
                 r = await self._client.post(url, json=body, headers=headers)
             except httpx.HTTPError as e:
@@ -122,6 +154,12 @@ class OpenAICompatibleProvider:
                         # Ollama/vLLM put thinking in a separate field; only its size is kept
                         thinking = msg.get("reasoning") or msg.get("reasoning_content")
                         finish = choice.get("finish_reason")
+                        err = choice.get("error")
+                        if finish == "error" or err:  # OpenRouter: provider failure inside a 200
+                            code = err.get("code") if isinstance(err, dict) else None
+                            code = code if isinstance(code, int) else "?"
+                            raise _ErrorIn200(f"provider error inside a 200 response (code {code})")
+                        model = data.get("model")
                         return Completion(
                             text,
                             p_tok or 0,
@@ -136,7 +174,11 @@ class OpenAICompatibleProvider:
                             reasoning_chars=len(thinking) if isinstance(thinking, str) else None,
                             finish_reason=finish[:32] if isinstance(finish, str) else None,
                             attempts=attempt + 1,
+                            response_model=model[:100] if isinstance(model, str) else None,
+                            cost=_cost(usage.get("cost")),
                         )
+                    except _ErrorIn200 as e:
+                        last = str(e)
                     except (
                         ValueError,
                         KeyError,
@@ -147,7 +189,10 @@ class OpenAICompatibleProvider:
                     ):
                         last = "malformed response"
                 else:
-                    last = f"HTTP {r.status_code}"
+                    reason = HTTP_REASONS.get(r.status_code)
+                    last = f"HTTP {r.status_code}" + (f": {reason}" if reason else "")
+                    if r.status_code == 429:
+                        wait = _retry_after(r)
                 if (
                     r.status_code != 200
                     and r.status_code not in (408, 409, 429)
@@ -155,8 +200,12 @@ class OpenAICompatibleProvider:
                 ):
                     break  # client error: retrying will not help (and never log the body/key)
             if attempt < self.max_retries:
-                await asyncio.sleep(min(2**attempt, 8))
+                await asyncio.sleep(min(2**attempt, 8) if wait is None else wait)
         raise ProviderError(f"{req.name}: provider call failed ({last})", attempts=attempt + 1)
+
+
+class _ErrorIn200(Exception):
+    pass
 
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
@@ -269,6 +318,8 @@ class Runner:
             output_chars=len(c.text),
             finish_reason=c.finish_reason,
             transport_attempts=c.attempts,
+            response_model=c.response_model,
+            cost_reported=c.cost,
         )
         log.debug("call %s ok (%d+%d tokens)", name, c.prompt_tokens, c.completion_tokens)
         return c.text, rec
@@ -302,12 +353,24 @@ class Runner:
         )
 
     def cost_usd(self) -> float | None:
+        """Estimate from configured prices; None (unknown) when prices are unset or any call
+        reported no token counts."""
         if self.cfg.price_in_per_mtok is None or self.cfg.price_out_per_mtok is None:
+            return None
+        if self.usage.calls_without_usage:
             return None
         return (
             self.usage.prompt_tokens * self.cfg.price_in_per_mtok
             + self.usage.completion_tokens * self.cfg.price_out_per_mtok
         ) / 1e6
+
+    def reported_cost_usd(self) -> float | None:
+        """Sum of provider-reported charges; None unless every answered call reported one."""
+        answered = [c for c in self.usage.call_log if c["outcome"] != "provider_error"]
+        costs = [c.get("cost_reported") for c in answered]
+        if not answered or any(c is None for c in costs):
+            return None
+        return round(sum(costs), 8)
 
 
 def make_provider(cfg: ModelConfig, max_retries: int = 2) -> Provider:

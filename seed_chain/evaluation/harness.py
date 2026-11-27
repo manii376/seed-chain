@@ -21,7 +21,7 @@ from statistics import mean
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from seed_chain.config import ModelConfig, Settings, load_settings, model_from_env
+from seed_chain.config import ModelConfig, Settings, judge_from_env, load_settings, model_from_env
 from seed_chain.contracts import LeakReport
 from seed_chain.models import PairwiseVerdict
 from seed_chain.pipeline import ABLATIONS, Pipeline
@@ -176,6 +176,12 @@ def public_cfg(cfg: ModelConfig) -> dict[str, Any]:
         "price_in_per_mtok": cfg.price_in_per_mtok,
         "price_out_per_mtok": cfg.price_out_per_mtok,
     }
+
+
+def shares_key(judge: ModelConfig, *others: ModelConfig) -> bool:
+    """True when the judge would spend on the same (non-empty) key as an answer-generating arm."""
+    key = judge.api_key.get_secret_value()
+    return bool(key) and any(key == o.api_key.get_secret_value() for o in others)
 
 
 def git_commit() -> str | None:
@@ -628,15 +634,22 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
     cfgs = {
         "team": model_from_env("SEED_TEAM_", default),
         "baseline": model_from_env("SEED_BASELINE_", default),
-        "judge": model_from_env("SEED_JUDGE_", default),
+        "judge": judge_from_env(default),  # own default model; never inherits SEED_API_KEY
     }
     if args.provider:
         cfgs = {k: c.model_copy(update={"provider": args.provider}) for k, c in cfgs.items()}
+    if cfgs["judge"].provider != "mock" and shares_key(
+        cfgs["judge"], cfgs["team"], cfgs["baseline"]
+    ):
+        raise SystemExit(
+            "SEED_JUDGE_API_KEY must be a separate key from the team/baseline key, so that judge "
+            "spending has its own limit"
+        )
     mock = any(c.provider == "mock" for c in cfgs.values())
     search: SearchTool = (
         NullSearch()
         if cfgs["team"].provider == "mock"
-        else make_search(settings.search, settings.search_url)
+        else make_search(settings.search, settings.search_url, settings.search_api_key)
     )
 
     ablations: list[str] = []
