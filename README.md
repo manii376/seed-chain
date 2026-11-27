@@ -152,7 +152,16 @@ Prompts are in `benchmarks/prompts.jsonl`. These are public examples from unrela
 judges' prompts. Results are written to `results/<timestamp>.json`, covering unsupported-sentence
 rate, key-point coverage, uncertainty handling, claim support coverage, contradictions, revision
 effectiveness, latency, calls, tokens, cost and a blind pairwise verdict with randomised order.
-Compute differences between the arms are disclosed in the output. **No benchmark results are
+Compute differences between the arms are disclosed in the output.
+
+The same file is a checkpoint. It is created when the run starts and rewritten atomically (temp
+file, fsync, replace) after every finished arm and every finished item. `metadata.status` is
+`running`, `completed`, `interrupted` (Ctrl-C/cancel) or `failed`. A hard kill cannot be caught,
+so it leaves `running` with a stale `metadata.progress.updated_at`. Only `completed` files are
+full results. Finished arms of an unfinished item are kept in `metadata.progress.current_item`.
+To continue a stopped run without repeating finished calls, use
+`seed-chain-eval <same options> --resume results/<file>.json`. This writes a new file and refuses
+if the seed, prompts, arms or judge differ. **No benchmark results are
 published in this repo yet**: none have been run against a real model.
 
 ## Environment variables

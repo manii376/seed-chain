@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import random
 import re
 import subprocess  # noqa: S404 - only `git rev-parse HEAD`
@@ -165,6 +166,60 @@ def load_items(path: Path, ids: list[str] | None, limit: int | None) -> list[dic
             raise SystemExit(f"unknown ids: {sorted(unknown)}")
         items = [i for i in items if i["id"] in ids]
     return items[:limit] if limit else items
+
+
+# ---------------------------------------------------------------- checkpoints
+
+RUNNING, COMPLETED, INTERRUPTED, FAILED = "running", "completed", "interrupted", "failed"
+
+
+def now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def reserve_path(out_dir: Path, ts: str) -> Path:
+    """Claim a fresh result file with exclusive create, so no earlier evaluation is overwritten."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n = 0
+    while True:
+        path = out_dir / (f"{ts}.json" if n == 0 else f"{ts}-{n}.json")
+        try:
+            with open(path, "x", encoding="utf-8"):
+                return path
+        except FileExistsError:
+            n += 1
+
+
+def write_atomic(path: Path, data: dict[str, Any]) -> None:
+    """Write to a temp file, fsync, then replace: readers see the old or the new file, never half."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def resume_from(
+    path: Path, metadata: dict[str, Any], items: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Completed rows and the unfinished item's finished arms from an earlier checkpoint.
+    Refuses unless the run is configured identically, so reused metrics stay comparable."""
+    try:
+        prior = json.loads(path.read_text(encoding="utf-8"))
+        pm, rows = prior["metadata"], list(prior["rows"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f"resume: cannot read checkpoint {path}: {e}") from e
+    for k in ("seed", "prompts_file", "mock", "arms", "judge"):
+        if pm.get(k) != metadata[k]:
+            raise SystemExit(f"resume: {k} differs from the checkpoint; start a fresh run")
+    if [r["id"] for r in rows] != [i["id"] for i in items][: len(rows)]:
+        raise SystemExit("resume: completed items are not a prefix of this run's items")
+    return rows, (pm.get("progress") or {}).get("current_item")
 
 
 # ---------------------------------------------------------------- run
@@ -416,54 +471,102 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
 
     items = load_items(Path(args.prompts), args.ids.split(",") if args.ids else None, args.limit)
     rng = random.Random(args.seed)  # noqa: S311 - reproducible ordering, not crypto
-    rows = []
-    for item in items:
-        print(f"[{item['id']}] running {len(arms)} arms", file=sys.stderr)
-        res = {a.name: await run_arm(a, judge, item, search) for a in arms}
-        pw = [await pairwise(judge, item, res[BASELINE], res[n], rng) for n in names[1:]]
-        rows.append(
-            {
-                "id": item["id"],
-                "field": item.get("field"),
-                "missing_info": item.get("missing_info", False),
-                "arms": res,
-                "pairwise": pw,
-            }
-        )
-
-    summary = summarise(rows, names)
-    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    report: dict[str, Any] = {
-        "metadata": {
-            "timestamp": ts,
-            "git_commit": git_commit(),
-            "seed": args.seed,
-            "mock": mock,
-            "prompts_file": str(args.prompts),
-            "items": [i["id"] for i in items],
-            "arms": {a.name: {**public_cfg(a.cfg), "ablations": sorted(a.ablations)} for a in arms},
-            "judge": public_cfg(judge.cfg),
-            "search": "none" if isinstance(search, NullSearch) else settings.search,
-            "heuristics": "key_point_coverage_heuristic and uncertainty_handled_heuristic are "
-            "case-insensitive substring/regex heuristics, not judgments of correctness.",
-        },
-        "rows": rows,
-        "summary": summary,
-        "disclosure": disclosure(summary, names),
+    metadata: dict[str, Any] = {
+        "timestamp": None,
+        "git_commit": git_commit(),
+        "seed": args.seed,
+        "mock": mock,
+        "prompts_file": str(args.prompts),
+        "items": [i["id"] for i in items],
+        "arms": {a.name: {**public_cfg(a.cfg), "ablations": sorted(a.ablations)} for a in arms},
+        "judge": public_cfg(judge.cfg),
+        "search": "none" if isinstance(search, NullSearch) else settings.search,
+        "heuristics": "key_point_coverage_heuristic and uncertainty_handled_heuristic are "
+        "case-insensitive substring/regex heuristics, not judgments of correctness.",
     }
     if mock:
-        report["metadata"]["note"] = (
+        metadata["note"] = (
             "MOCK RUN: at least one arm used the mock provider. Outputs are canned; "
             "numbers are not evidence of quality."
         )
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"{ts}.json"
-    n = 1
-    while path.exists():
-        path = out_dir / f"{ts}-{n}.json"
-        n += 1
-    path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    rows: list[dict[str, Any]] = []
+    partial: dict[str, Any] | None = None  # arms already finished for an unfinished item
+    if args.resume:
+        rows, partial = resume_from(Path(args.resume), metadata, items)
+        for row in rows:  # advance the RNG exactly as the original run did
+            for p in row["pairwise"]:
+                if order_pair(rng, p["baseline_arm"], p["team_arm"]) != p["positions"]:
+                    raise SystemExit("resume: judge order mismatch; start a fresh run")
+
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    path = reserve_path(Path(args.out), ts)
+    metadata.update(
+        timestamp=ts,
+        evaluation_id=path.stem,
+        status=RUNNING,
+        started_at=now_iso(),
+        finished_at=None,
+        resumed_from=str(args.resume) if args.resume else None,
+        progress={
+            "last_stage": None,
+            "updated_at": None,
+            "completed_items": 0,
+            "current_item": None,
+            "error": None,
+        },
+    )
+    report: dict[str, Any] = {"metadata": metadata, "rows": rows}
+
+    def save(stage: str, *, final: bool = False) -> None:
+        prog = metadata["progress"]
+        prog.update(last_stage=stage, updated_at=now_iso(), completed_items=len(rows))
+        report["summary"] = summarise(rows, names)
+        report["disclosure"] = disclosure(report["summary"], names)
+        try:
+            write_atomic(path, report)
+        except OSError as e:
+            if final:
+                raise
+            print(f"warning: checkpoint write failed ({e}); continuing", file=sys.stderr)
+
+    print(f"checkpoint: {path}", file=sys.stderr)
+    save("started")
+    try:
+        for item in items[len(rows) :]:
+            print(f"[{item['id']}] running {len(arms)} arms", file=sys.stderr)
+            done = partial["arms"] if partial and partial["id"] == item["id"] else {}
+            partial = None
+            res: dict[str, Any] = {}
+            metadata["progress"]["current_item"] = {"id": item["id"], "arms": res}
+            for a in arms:
+                if a.name in done and not done[a.name].get("error"):
+                    res[a.name] = done[a.name]  # reused from the resumed checkpoint
+                    continue
+                res[a.name] = await run_arm(a, judge, item, search)
+                res[a.name]["completed_at"] = now_iso()
+                save(f"{item['id']}:{a.name}")
+            pw = [await pairwise(judge, item, res[BASELINE], res[n], rng) for n in names[1:]]
+            rows.append(
+                {
+                    "id": item["id"],
+                    "field": item.get("field"),
+                    "missing_info": item.get("missing_info", False),
+                    "arms": res,
+                    "pairwise": pw,
+                    "completed_at": now_iso(),
+                }
+            )
+            metadata["progress"]["current_item"] = None
+            save(f"{item['id']}:done")
+    except BaseException as e:  # Ctrl-C and cancellation included; a hard kill cannot be caught
+        metadata["status"] = FAILED if isinstance(e, Exception) else INTERRUPTED
+        metadata["progress"]["error"] = f"{type(e).__name__}: {e}"
+        metadata["finished_at"] = now_iso()
+        save("aborted")
+        raise
+    metadata["status"] = COMPLETED
+    metadata["finished_at"] = now_iso()
+    save("finished", final=True)
     return report, path
 
 
@@ -514,6 +617,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ids", help="comma-separated item ids")
     ap.add_argument("--ablations", help=f"comma-separated or 'all'; from {sorted(ABLATIONS)}")
     ap.add_argument("--provider", choices=["mock"], help="force every arm and the judge to mock")
+    ap.add_argument("--resume", help="earlier result/checkpoint file to continue from")
     args = ap.parse_args(argv)
     report, path = asyncio.run(run(args))
     print_table(report, path)
