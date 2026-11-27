@@ -99,7 +99,7 @@ The security-auditor agent ran an independent, read-only review.
 | Per-job call budget | `max_calls_per_job=300`, checked before every call. **OK** |
 | Queue capacity | Rejects above 4 × concurrency jobs in flight, without using quota. A test was added in this review. **OK** |
 | Timeouts | Each job has a timeout counted from when it starts running; each model call has its own timeout. **OK** |
-| Request body limit | 256 KB by default; also enforced on chunked bodies. **OK** |
+| Request body limit | 256 KB by default (413 above it, tested). The security auditor found, by reading the SDK source, that the limit also applies to chunked bodies; that case is not tested. **OK** |
 | Trace pagination | Isolated per job. The DoS found in the review is **fixed in `03259c4`**. |
 | SQLite | WAL mode, parameterised SQL. On restart, unfinished jobs are marked interrupted. **OK** |
 | Error redaction | Clients get fixed-format messages, or `internal error (Type)`. **OK** |
