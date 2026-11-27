@@ -1,13 +1,16 @@
-"""Baseline (arm A) vs team (arm B) evaluation harness, with optional ablation arms.
+"""Three-arm evaluation harness: standard baseline (A), Seed Chain team (B) and an
+equal-budget single-model comparator (C), with optional team ablation arms.
 
-Every number written is computed from the runs made here. Mock runs are flagged and are not
-evidence of quality.
+Every pair is judged blind in both answer orders. Team fallbacks to the baseline are never
+counted as team answers. Every number written is computed from the runs made here. Mock runs
+are flagged and are not evidence of quality. The protocol is in docs/EVALUATION_PROTOCOL.md.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import random
@@ -21,18 +24,29 @@ from statistics import mean
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from seed_chain.config import ModelConfig, Settings, judge_from_env, load_settings, model_from_env
+from seed_chain import answer_format
+from seed_chain.config import (
+    ModelConfig,
+    Settings,
+    first_pass_calls,
+    judge_from_env,
+    load_settings,
+    model_from_env,
+)
 from seed_chain.contracts import LeakReport
+from seed_chain.evaluation import equal_budget
 from seed_chain.models import PairwiseVerdict
 from seed_chain.pipeline import ABLATIONS, Pipeline
-from seed_chain.prompts import wrap_data
-from seed_chain.provider import CallHook, Provider, Runner, make_provider
+from seed_chain.prompts import PROMPT_DIR, PROMPT_NAMES, load_prompt, wrap_data
+from seed_chain.provider import CallHook, Provider, ProviderError, Runner, make_provider
 from seed_chain.search import NullSearch, SearchTool, make_search
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_PROMPTS = ROOT / "benchmarks" / "prompts.jsonl"
-BASELINE = "baseline"
-TEAM = "team"
+BASELINE = "baseline"  # arm A
+TEAM = "team"  # arm B
+EQUAL = "equal_budget"  # arm C
+PROTOCOL_VERSION = "three-arm-double-order-v1"
 CALL_SAVE_INTERVAL_S = 1.0  # min gap between per-call checkpoint writes (arm-level writes: always)
 USAGE_NOTES = (
     "Token counts are as reported by the provider (null where it reported none; sums are then "
@@ -68,26 +82,6 @@ def key_point_coverage(text: str, key_points: list[str]) -> float | None:
 def handles_uncertainty(text: str) -> bool:
     """Heuristic: assumptions section / explicit unknown / assumption language present."""
     return bool(UNCERTAINTY.search(text or ""))
-
-
-def team_answer_text(result: dict[str, Any]) -> str:
-    """Team answer as plain prose (no claim-id citations, which would reveal the arm to a judge)."""
-    fa = result.get("final_answer")
-    if not fa:
-        return result.get("final_text") or ""
-    text = " ".join(s["sentence"] for s in fa["answer"])
-    if fa["assumptions_section"]:
-        text += "\n\nAssumptions:\n" + "\n".join(
-            f"- {s['sentence']}" for s in fa["assumptions_section"]
-        )
-    return text
-
-
-def team_sentences(result: dict[str, Any]) -> list[str]:
-    fa = result.get("final_answer")
-    if not fa:
-        return split_sentences(result.get("final_text") or "")
-    return [s["sentence"] for s in fa["answer"] + fa["assumptions_section"]]
 
 
 def _stage_measured(stages: dict[str, Any], name: str, skipped_ok: bool = False) -> bool:
@@ -243,6 +237,51 @@ def load_items(path: Path, ids: list[str] | None, limit: int | None) -> list[dic
     return items[:limit] if limit else items
 
 
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def prompt_versions() -> dict[str, Any]:
+    """sha256 and temperature of every runtime prompt, plus the shared answer format."""
+    return {
+        "answer_format": {"version": answer_format.VERSION, "sha256": _sha256(answer_format.FORMAT_PATH)},
+        "prompts": {n: {"sha256": _sha256(PROMPT_DIR / f"{n}.toml"),
+                        "temperature": load_prompt(n).temperature} for n in PROMPT_NAMES},
+    }  # fmt: skip
+
+
+def benchmark_manifest(path: Path, items: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "file": str(path),
+        "sha256": _sha256(path),
+        "items": len(items),
+        "fields": sorted({k for i in items for k in i}),
+        "note": "Benchmark items, references and scoring fields must be committed (and this hash "
+        "recorded) before a primary run; see docs/EVALUATION_PROTOCOL.md.",
+    }
+
+
+ITEM_LISTS = ("key_points", "caveats", "constraints", "expected_answers")
+
+
+def validate_items(items: list[dict[str, Any]]) -> None:
+    seen = set()
+    for i in items:
+        if not isinstance(i.get("id"), str) or not i["id"] or i["id"] in seen:
+            raise SystemExit(f"benchmark: missing or duplicate id {i.get('id')!r}")
+        seen.add(i["id"])
+        if not isinstance(i.get("prompt"), str) or not i["prompt"].strip():
+            raise SystemExit(f"benchmark {i['id']}: prompt must be a non-empty string")
+        for k in ITEM_LISTS:
+            if k in i and not (isinstance(i[k], list) and all(isinstance(x, str) for x in i[k])):
+                raise SystemExit(f"benchmark {i['id']}: {k} must be a list of strings")
+        for p in i.get("expected_answers", []):
+            try:
+                re.compile(p)
+            except re.error as e:
+                raise SystemExit(f"benchmark {i['id']}: bad expected_answers pattern {p!r}") from e
+
+
 # ---------------------------------------------------------------- checkpoints
 
 RUNNING, COMPLETED, INTERRUPTED, FAILED = "running", "completed", "interrupted", "failed"
@@ -296,7 +335,7 @@ def resume_from(
         pm, rows = prior["metadata"], list(prior["rows"])
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise SystemExit(f"resume: cannot read checkpoint {path}: {e}") from e
-    for k in ("seed", "prompts_file", "mock", "arms", "judge", "search", "git_commit"):
+    for k in RESUME_KEYS:
         if pm.get(k) != metadata[k]:
             raise SystemExit(f"resume: {k} differs from the checkpoint; start a fresh run")
     names = list(metadata["arms"])
@@ -321,6 +360,10 @@ def resume_from(
     return rows, partial
 
 
+RESUME_KEYS = ("seed", "prompts_file", "mock", "arms", "judge", "search", "git_commit", "protocol",
+               "equal_budget", "prompt_versions", "benchmark", "workload")  # fmt: skip
+
+
 def _arm_ok(arm: Any, name: str) -> bool:
     return isinstance(arm, dict) and arm.get("arm") == name and "error" in arm
 
@@ -332,10 +375,11 @@ def _row_ok(row: Any, names: list[str]) -> bool:
         and isinstance(row.get("arms"), dict)
         and list(row["arms"]) == names
         and all(_arm_ok(a, n) for n, a in row["arms"].items())
-        and isinstance(row.get("pairwise"), list)
-        and [p.get("team_arm") for p in row["pairwise"]] == names[1:]  # one RNG draw each
-        and all(isinstance(p.get("positions"), dict) for p in row["pairwise"])
-    )
+        and isinstance(row.get("comparisons"), list)
+        and [tuple(c.get("pair", ())) for c in row["comparisons"]] == pairs_for(names)
+        and all(isinstance(c.get("first_positions"), dict) and len(c.get("judgments", [])) == 2
+                for c in row["comparisons"])
+    )  # fmt: skip
 
 
 # ---------------------------------------------------------------- run
@@ -434,6 +478,47 @@ def _not_run(reason: str) -> dict[str, Any]:
             "unsupported_rate": None, "details": [], "error": reason, "attempts": 0}  # fmt: skip
 
 
+def objective_metrics(text: str, item: dict[str, Any]) -> dict[str, Any]:
+    """Reference-based measures that need no model opinion. Each is None when the benchmark item
+    does not define what it needs (nothing is invented). All are labelled heuristics: substring
+    or regex matching, not judgments of correctness."""
+    exp = item.get("expected_answers") or []
+    return {
+        "key_point_coverage_heuristic": key_point_coverage(text, item.get("key_points", [])),
+        "caveat_coverage_heuristic": key_point_coverage(text, item.get("caveats", [])),
+        "constraint_satisfaction_heuristic": key_point_coverage(text, item.get("constraints", [])),
+        "reference_match_heuristic": (
+            any(re.search(p, text or "", re.IGNORECASE) for p in exp) if exp else None
+        ),
+        "uncertainty_handled_heuristic": (
+            handles_uncertainty(text) if item.get("missing_info") else None
+        ),
+    }
+
+
+def team_outcome(row: dict[str, Any], res: dict[str, Any] | None) -> str:
+    """completed (a genuine team answer) | fallback (the disclosed baseline was returned) |
+    failed (the arm raised) | incomplete (no final answer and no fallback)."""
+    if row.get("error"):
+        return "failed"
+    if res is None:
+        return "incomplete"
+    if res.get("fallback") is not None:
+        return "fallback"
+    return "completed" if res.get("final_answer") else "incomplete"
+
+
+def judgeable(row: dict[str, Any]) -> str | None:
+    """Why this arm's answer must not be judged (None: it may be judged)."""
+    if row.get("error"):
+        return "arm failed"
+    if row.get("outcome") not in (None, "completed"):
+        return f"team {row['outcome']}: not a genuine team answer"
+    if not (row.get("judge_text") or row.get("answer")):
+        return "no answer text"
+    return None
+
+
 async def run_arm(
     arm: Arm,
     judge: Arm,
@@ -441,44 +526,73 @@ async def run_arm(
     search: SearchTool,
     *,
     on_call: CallHook | None = None,
+    context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """One arm on one item. `context` carries what arm C needs and nothing else: the team's
+    token total (its budget) and arm A's (a size estimate for one candidate)."""
     row: dict[str, Any] = {"arm": arm.name, "model": arm.cfg.model, "error": None}
-    p = Pipeline(arm.runner(on_call), arm.settings, search, ablations=arm.ablations)
+    runner = arm.runner(on_call)
+    p = Pipeline(runner, arm.settings, search, ablations=arm.ablations)
     t0 = time.perf_counter()
+    res: dict[str, Any] | None = None
     try:
         if arm.name == BASELINE:
             res = await p.baseline(item["prompt"])
-            text, sentences = res["answer"], split_sentences(res["answer"])
+            row["judge_text"], row["format_conformed"] = answer_format.normalise(res["answer"])
+            text = res["answer"]
             row["trace"] = {
                 "mode": "baseline",
                 "stages": {"generalist_answer": {"status": "completed"}},
             }
+        elif arm.name == EQUAL:
+            target = (context or {}).get("target_tokens")
+            if not target:
+                raise ProviderError("equal-budget arm not run: the team's token usage is unknown")
+            out = await equal_budget.run_equal_budget(
+                runner, item["prompt"], target, (context or {}).get("prior_tokens"), arm.cfg.seed
+            )
+            res = {"usage": p.usage_report(), "latency_s": round(time.perf_counter() - t0, 3)}
+            text = out["answer"]
+            row["judge_text"], row["format_conformed"] = answer_format.normalise(text)
+            row["budget"] = out["budget"]
+            row["equal_budget"] = {k: out[k] for k in ("candidates", "candidates_ok", "selection")}
+            row["trace"] = {"mode": "equal_budget", "candidates": out["candidates"]}
         else:
             res = await p.solve(item["prompt"])
-            text, sentences = team_answer_text(res), team_sentences(res)
+            text = res.get("final_text") or ""
             row["team"] = team_metrics(res)
             row["trace"] = {k: v for k, v in res.items() if k not in ("usage", "latency_s")}
+            row["judge_text"] = (
+                answer_format.from_final_answer(res["final_answer"]) if res.get("final_answer")
+                else None  # a fallback is the baseline's text, never judged as the team's
+            )  # fmt: skip
+            row["format_conformed"] = True
         row.update(usage_row(res))
-        row["answer"] = text
-        row["key_point_coverage_heuristic"] = key_point_coverage(text, item.get("key_points", []))
-        row["uncertainty_handled_heuristic"] = (
-            handles_uncertainty(text) if item.get("missing_info") else None
-        )
+        row["answer"] = text  # the arm's original output, kept apart from the judge-visible text
+        row.update(objective_metrics(row.get("judge_text") or text, item))
     except Exception as e:  # noqa: BLE001 - per-item errors are recorded, never fatal
         row["error"] = f"{type(e).__name__}: {e}"
         # the calls made before the failure were spent: keep their usage and what was recorded
         row.update(usage_row({"usage": p.usage_report(),
                               "latency_s": round(time.perf_counter() - t0, 3)}))  # fmt: skip
-        row["trace"] = (
-            {"mode": "baseline",
-             "stages": {"generalist_answer": {"status": "failed", "error": row["error"]}}}
-            if arm.name == BASELINE
-            else p.partial_trace(row["error"])
-        )  # fmt: skip
-        row["unsupported"] = _not_run("arm failed")
+        if arm.name == BASELINE:
+            row["trace"] = {"mode": "baseline",
+                            "stages": {"generalist_answer": {"status": "failed", "error": row["error"]}}}  # fmt: skip
+        elif arm.name == EQUAL:
+            row["trace"] = {"mode": "equal_budget", "error": row["error"]}
+            row["budget"] = {"target_tokens": (context or {}).get("target_tokens"),
+                             "budget_matched": False, "unmatched_reason": "arm failed"}  # fmt: skip
+        else:
+            row["trace"] = p.partial_trace(row["error"])
+    if arm.name not in (BASELINE, EQUAL):
+        row["outcome"] = team_outcome(row, res)
+        if res is not None and res.get("fallback"):
+            row["fallback"] = res["fallback"]
+    if why := judgeable(row):
+        row["unsupported"] = _not_run(why)
         return row
     row["unsupported"], row["judge_usage"] = await judge_unsupported(
-        judge, item, sentences, on_call
+        judge, item, answer_format.sentences(row["judge_text"]), on_call
     )
     return row
 
@@ -486,29 +600,34 @@ async def run_arm(
 async def pairwise(
     judge: Arm,
     item: dict[str, Any],
-    base: dict[str, Any],
-    team: dict[str, Any],
-    rng: random.Random,
+    x: dict[str, Any],
+    y: dict[str, Any],
+    rng: random.Random | None = None,
     *,
+    positions: dict[str, str] | None = None,
     on_call: CallHook | None = None,
 ) -> dict[str, Any]:
-    """status: completed | failed (judge error: no winner, never a tie) | not_run (an arm failed)."""
-    pos = order_pair(
-        rng, base["arm"], team["arm"]
-    )  # drawn even on error: keeps the RNG stream stable
-    out: dict[str, Any] = {"baseline_arm": base["arm"], "team_arm": team["arm"], "positions": pos}
-    if base.get("error") or team.get("error"):
-        out.update(status="not_run", error="arm failed; not judged")
+    """ONE blind judgment of two answers. The judge sees neutral labels A/B, the request, the
+    reference notes and the shared-format texts: no arm name, model or trace. The verdict is
+    mapped back to arms only after it is returned. status: completed | failed (no winner:
+    never a tie) | not_run (an arm cannot be judged)."""
+    pos = positions or order_pair(rng, x["arm"], y["arm"])  # type: ignore[arg-type]
+    out: dict[str, Any] = {"positions": pos}
+    if (why := judgeable(x)) or (why := judgeable(y)):
+        out.update(status="not_run", error=why)
         return out
-    answers = {base["arm"]: base["answer"], team["arm"]: team["answer"]}
+    texts = {
+        x["arm"]: x.get("judge_text") or x["answer"],
+        y["arm"]: y.get("judge_text") or y["answer"],
+    }
     r = judge.runner(on_call)
     try:
         v = await r.json(
             "pairwise_judge",
             {
                 "prompt": wrap_data(item["prompt"]),
-                "answer_a": wrap_data(answers[pos["A"]]),
-                "answer_b": wrap_data(answers[pos["B"]]),
+                "answer_a": wrap_data(texts[pos["A"]]),
+                "answer_b": wrap_data(texts[pos["B"]]),
                 "reference": wrap_data(item.get("reference", "")),
             },
             PairwiseVerdict,
@@ -519,6 +638,7 @@ async def pairwise(
         return out
     out.update(
         status="completed",
+        response=v.model_dump(),  # the judge's verdict exactly as returned (neutral labels)
         winner_position=v.winner,
         winner_arm=map_winner(v.winner, pos),
         reason=v.reason,
@@ -526,6 +646,53 @@ async def pairwise(
         judge_usage=judge_report(r),
     )
     return out
+
+
+def classify(x: str, y: str, judgments: list[dict[str, Any]]) -> str:
+    """One outcome per pair from its two reversed-order judgments (never two observations)."""
+    if any(j["status"] == "not_run" for j in judgments):
+        return "not_run"
+    if any(j["status"] != "completed" for j in judgments):
+        return "unjudged"
+    first, second = (j["winner_arm"] for j in judgments)
+    if first != second:
+        return "position_sensitive"
+    return {x: "stable_x", y: "stable_y", "tie": "stable_tie"}[first]
+
+
+async def compare(
+    judge: Arm,
+    item: dict[str, Any],
+    rows: dict[str, dict[str, Any]],
+    x: str,
+    y: str,
+    rng: random.Random,
+    *,
+    on_call: CallHook | None = None,
+) -> dict[str, Any]:
+    """Both orders of one pair: a random first order, then the reverse."""
+    first = order_pair(rng, x, y)  # drawn even when not judged: keeps the RNG stream stable
+    second = {"A": first["B"], "B": first["A"]}
+    judgments = [await pairwise(judge, item, rows[x], rows[y], positions=p, on_call=on_call)
+                 for p in (first, second)]  # fmt: skip
+    outcome = classify(x, y, judgments)
+    out: dict[str, Any] = {
+        "pair": [x, y],
+        "first_positions": first,
+        "judgments": judgments,
+        "outcome": outcome,
+        "winner_arm": {"stable_x": x, "stable_y": y, "stable_tie": "tie"}.get(outcome),
+    }
+    if EQUAL in (x, y):
+        out["budget_matched"] = bool((rows[EQUAL].get("budget") or {}).get("budget_matched"))
+    return out
+
+
+def pairs_for(names: list[str]) -> list[tuple[str, str]]:
+    """A vs B, A vs C, B vs C, then each ablation arm against the baseline."""
+    core = [n for n in (BASELINE, TEAM, EQUAL) if n in names]
+    out = [(core[i], core[j]) for i in range(len(core)) for j in range(i + 1, len(core))]
+    return out + [(BASELINE, n) for n in names if n not in core]
 
 
 def _mean(xs: list[Any]) -> float | None:
@@ -540,22 +707,40 @@ def _judgment_status(u: Any) -> str:
     return u.get("status") or ("failed" if "error" in u else "completed")
 
 
-def _pairwise_status(p: dict[str, Any]) -> str:
-    if "status" in p:
-        return p["status"]
-    if "winner_arm" in p:
-        return "completed"
-    return "not_run" if p.get("error") == "arm failed; not judged" else "failed"
+def pair_stats(comps: list[dict[str, Any]], me: str) -> dict[str, Any]:
+    """Outcomes of `me` against one opponent. Each pair counts once (its two orders together)."""
+    o = [c["outcome"] for c in comps]
+    mine = [c for c in comps if c["outcome"] in ("stable_x", "stable_y")]
+    wins = sum(c["winner_arm"] == me for c in mine)
+    stable = len(mine) + o.count("stable_tie")
+    split = o.count("position_sensitive")
+    return {
+        "comparisons": len(comps),
+        "stable_wins": wins,
+        "stable_losses": len(mine) - wins,
+        "stable_ties": o.count("stable_tie"),
+        "position_sensitive": split,
+        "unjudged": o.count("unjudged"),
+        "not_run": o.count("not_run"),
+        "order_reversal_disagreement_rate": (
+            round(split / (stable + split), 4) if stable + split else None
+        ),
+    }
 
 
 def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any]:
-    """Over completed items only. Unavailable measurements (failed arm, failed judge, missing
-    token usage) are excluded from means and totals and counted separately, never read as 0."""
+    """Unavailable measurements (failed arm, failed judge, missing token usage) are excluded
+    from means and totals and counted separately, never read as 0. Team quality is computed
+    over genuine team completions only; fallbacks and failures are reported as rates."""
     arms: dict[str, Any] = {}
+    comps = [c for r in rows for c in r.get("comparisons", [])]
     for name in arm_names:
         every = [r["arms"][name] for r in rows]
-        ok = [a for a in every if not a.get("error")]
         failed_arms = [a for a in every if a.get("error")]
+        ok = [
+            a for a in every if not a.get("error") and a.get("outcome", "completed") == "completed"
+        ]
+        ran = [a for a in every if not a.get("error")]  # genuine or fallback: calls were made
         tok = [a for a in ok if a.get("tokens_complete", True)]
         unc = [a["uncertainty_handled_heuristic"] for a in ok]
         unc = [u for u in unc if u is not None]
@@ -565,8 +750,10 @@ def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any
             u for u, s in zip(judgments, jstatus, strict=True) if s in ("completed", "partial")
         ]
         s: dict[str, Any] = {
+            "items": len(every),
             "items_ok": len(ok),
             "items_error": len(failed_arms),
+            "failure_rate": round(len(failed_arms) / len(every), 4) if every else None,
             "mean_latency_s": _mean([a.get("latency_s") for a in ok]),
             "mean_model_calls": _mean([a.get("model_calls") for a in ok]),
             **{
@@ -578,9 +765,20 @@ def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any
                     "estimated_cost_usd",
                 )
             },
-            "mean_key_point_coverage_heuristic": _mean(
-                [a.get("key_point_coverage_heuristic") for a in ok]
-            ),
+            **{
+                f"mean_{k}": _mean([a.get(k) for a in ok])
+                for k in (
+                    "key_point_coverage_heuristic",
+                    "caveat_coverage_heuristic",
+                    "constraint_satisfaction_heuristic",
+                )
+            },  # fmt: skip
+            "reference_match_heuristic": (
+                f"{sum(bool(a['reference_match_heuristic']) for a in ok if a.get('reference_match_heuristic') is not None)}/"
+                f"{sum(a.get('reference_match_heuristic') is not None for a in ok)}"
+                if any(a.get("reference_match_heuristic") is not None for a in ok)
+                else None
+            ),  # fmt: skip
             "total_model_calls": sum(a["model_calls"] for a in ok) if ok else None,
             "total_tokens": sum(a["total_tokens"] for a in tok) if tok else None,
             "mean_reported_cost_usd": _mean(
@@ -597,7 +795,7 @@ def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any
                 "completed": jstatus.count("completed"),
                 "partial": jstatus.count("partial"),
                 "failed": jstatus.count("failed"),
-                "not_run": jstatus.count("not_run") + len(failed_arms),
+                "not_run": jstatus.count("not_run") + len(every) - len(ok),
             },
             "mean_unsupported_rate": _mean([u.get("unsupported_rate") for u in measured]),
             "total_unsupported_sentences": (
@@ -608,48 +806,85 @@ def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any
             ),
             "uncertainty_handled_heuristic": f"{sum(unc)}/{len(unc)}" if unc else None,
         }
-        if name != BASELINE:
-            tm = [a["team"] for a in ok]
+        if name not in (BASELINE, EQUAL):
+            outcomes = [
+                a.get("outcome", "failed" if a.get("error") else "completed") for a in every
+            ]
+            s["outcomes"] = {
+                k: outcomes.count(k) for k in ("completed", "fallback", "failed", "incomplete")
+            }
+            s["fallback_rate"] = (
+                round(outcomes.count("fallback") / len(every), 4) if every else None
+            )
+            s["fallbacks"] = [
+                {"id": r["id"], **{k: r["arms"][name]["fallback"].get(k)
+                                   for k in ("kind", "stage", "calls_used", "reason")}}
+                for r in rows if r["arms"][name].get("fallback")
+            ]  # fmt: skip
+            s["operational"] = {  # every run that made calls, fallbacks included
+                "runs": len(ran),
+                "mean_latency_s": _mean([a.get("latency_s") for a in ran]),
+                "mean_model_calls": _mean([a.get("model_calls") for a in ran]),
+            }
+            tm = [a["team"] for a in ok if a.get("team")]
             s.update(
                 {
                     f"mean_{k}": _mean([t.get(k) for t in tm])
-                    for k in (
-                        "claim_support_coverage",
-                        "contradictions_found",
-                        "revision_effectiveness",
-                        "baseline_claims_rejected",
-                    )
+                    for k in ("claim_support_coverage", "contradictions_found",
+                              "revision_effectiveness", "baseline_claims_rejected")
                 }
-            )
-            s["fallback_used"] = sum(t["fallback_used"] for t in tm)
-            pw = [p for r in rows for p in r["pairwise"] if p["team_arm"] == name]
-            pstatus = [_pairwise_status(p) for p in pw]
-            judged = [p for p, st in zip(pw, pstatus, strict=True) if st == "completed"]
-            s["pairwise_vs_baseline"] = {
-                "wins": sum(p["winner_arm"] == name for p in judged),
-                "losses": sum(p["winner_arm"] == BASELINE for p in judged),
-                "ties": sum(p["winner_arm"] == "tie" for p in judged),
-                "not_judged": len(pw) - len(judged),
-                "judge_failed": pstatus.count("failed"),
-                "arm_failed": pstatus.count("not_run"),
-                "team_shown_as_A": sum(p["positions"]["A"] == name for p in pw),
-            }
+            )  # fmt: skip
+        if name == EQUAL:
+            b = [a.get("budget") or {} for a in every]
+            s["budget"] = {
+                "matched": sum(bool(x.get("budget_matched")) for x in b),
+                "unmatched": sum(not x.get("budget_matched") for x in b),
+                "mean_abs_deviation_pct": _mean([abs(x["deviation_pct"]) for x in b
+                                                 if x.get("deviation_pct") is not None]),
+                "unmatched_reasons": sorted({x.get("unmatched_reason") for x in b
+                                             if not x.get("budget_matched")} - {None}),
+            }  # fmt: skip
+        s["pairwise"] = {}
+        for other in arm_names:
+            mine = [c for c in comps if set(c["pair"]) == {name, other} and name != other]
+            if not mine:
+                continue
+            st = pair_stats(mine, name)
+            if EQUAL in (name, other):
+                st["budget_matched_only"] = pair_stats(
+                    [c for c in mine if c.get("budget_matched")], name
+                )
+            s["pairwise"][other] = st
         arms[name] = s
     return arms
 
 
 def disclosure(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any]:
+    arm_recs = [r["arms"][n] for r in rows for n in arm_names]
+    judge_recs = (
+        [a["judge_usage"] for r in rows for a in r["arms"].values() if a.get("judge_usage")]
+        + [j["judge_usage"] for r in rows for c in r.get("comparisons", [])
+           for j in c["judgments"] if j.get("judge_usage")]
+    )  # fmt: skip
+    gen, jud = cost_total(arm_recs), cost_total(judge_recs)
     out: dict[str, Any] = {
-        "note": "Team arms make many more model calls than the single-call baseline; compare "
-        "quality metrics with this compute difference in mind. Judge calls are excluded.",
+        "note": "The team and the equal-budget arm make many more model calls than the "
+        "single-call baseline; ratios below are generation calls only (judge calls excluded).",
         "reported_cost": {
-            "arms": cost_total([r["arms"][n] for r in rows for n in arm_names]),
-            "judge": cost_total(
-                [a["judge_usage"] for r in rows for a in r["arms"].values() if a.get("judge_usage")]
-                + [p["judge_usage"] for r in rows for p in r["pairwise"] if p.get("judge_usage")]
-            ),
+            "arms": gen,
+            "judge": jud,
+            "combined_usd": (
+                round(gen["usd"] + jud["usd"], 10)
+                if gen["complete"]
+                and jud["complete"]
+                and gen["usd"] is not None
+                and jud["usd"] is not None
+                else None
+            ),  # fmt: skip
             "note": "provider-reported USD; `usd` is null unless every call reported a charge "
-            "(`known_usd` is then only a lower bound). Never mixed with estimated_cost_usd.",
+            "(`known_usd` is then only a lower bound). Generation and judging are kept apart; "
+            "combined_usd is an extra figure, null unless both are complete. Never mixed with "
+            "estimated_cost_usd.",
         },
     }
 
@@ -675,8 +910,8 @@ def disclosure(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, An
             "call_ratio_vs_baseline": ratio(pairs, "model_calls"),
             "token_ratio_vs_baseline": ratio(tok, "total_tokens"),
             "latency_ratio_vs_baseline": ratio(pairs, "latency_s"),
-            "note": "ratios over items where both arms succeeded (tokens: where every call of "
-            "both arms reported usage)",
+            "note": "ratios over items where both arms ran (tokens: where every call of both "
+            "arms reported usage)",
         }
     return out
 
@@ -726,11 +961,14 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         Arm(BASELINE, cfgs["baseline"], settings, set()),
         Arm(TEAM, cfgs["team"], settings, set()),
     ]
+    if not args.no_equal_budget:  # arm C: the baseline's model and settings, the team's budget
+        arms.append(Arm(EQUAL, cfgs["baseline"], settings, set()))
     arms += [Arm(f"{TEAM}-{a}", cfgs["team"], settings, {a}) for a in ablations]
     judge = Arm("judge", cfgs["judge"], settings, set())
     names = [a.name for a in arms]
 
     items = load_items(Path(args.prompts), args.ids.split(",") if args.ids else None, args.limit)
+    validate_items(items)
     rng = random.Random(args.seed)  # noqa: S311 - reproducible ordering, not crypto
     metadata: dict[str, Any] = {
         "timestamp": None,
@@ -742,6 +980,31 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         "arms": {a.name: {**public_cfg(a.cfg), "ablations": sorted(a.ablations)} for a in arms},
         "judge": public_cfg(judge.cfg),
         "search": "none" if isinstance(search, NullSearch) else settings.search,
+        "protocol": {
+            "version": PROTOCOL_VERSION,
+            "arms": {
+                BASELINE: "A: one direct answer (generalist_answer)",
+                TEAM: "B: full Seed Chain team",
+                EQUAL: "C: equal-budget self-consistency",
+            },
+            "pairs": [list(p) for p in pairs_for(names)],
+            "judging": "blind, neutral labels A/B, every pair judged in both orders; outcome "
+            "per pair: stable_x | stable_y | stable_tie | position_sensitive | unjudged | not_run",
+            "team_fallback": "never judged or scored as a team answer; reported as fallback_rate",
+            "judge_text": answer_format.VERSION,
+        },  # fmt: skip
+        "equal_budget": equal_budget.manifest() if EQUAL in names else None,
+        "prompt_versions": prompt_versions(),
+        "benchmark": benchmark_manifest(Path(args.prompts), items),
+        "workload": {
+            "max_tasks": settings.max_tasks,
+            "max_claims": settings.max_claims,
+            "max_calls_per_job": settings.max_calls_per_job,
+            "max_retries": settings.max_retries,
+            "max_revisions": settings.max_revisions,
+            "communication_rounds": settings.communication_rounds,
+            "first_pass_calls": first_pass_calls(settings.max_tasks, settings.max_claims),
+        },  # fmt: skip
         "heuristics": "key_point_coverage_heuristic and uncertainty_handled_heuristic are "
         "case-insensitive substring/regex heuristics, not judgments of correctness.",
         "token_notes": USAGE_NOTES,
@@ -756,8 +1019,8 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
     if args.resume:
         rows, partial = resume_from(Path(args.resume), metadata, items)
         for row in rows:  # advance the RNG exactly as the original run did
-            for p in row["pairwise"]:
-                if order_pair(rng, p["baseline_arm"], p["team_arm"]) != p["positions"]:
+            for c in row["comparisons"]:
+                if order_pair(rng, *c["pair"]) != c["first_positions"]:
                     raise SystemExit("resume: judge order mismatch; start a fresh run")
 
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -824,14 +1087,21 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
                     res[a.name] = done[a.name]  # reused from the resumed checkpoint
                     continue
                 hook = track(item["id"], a.name)
-                res[a.name] = await run_arm(a, judge, item, search, on_call=hook)
+                ctx = None
+                if a.name == EQUAL:  # only numbers cross over: never the team's text or trace
+                    team, base = res.get(TEAM) or {}, res.get(BASELINE) or {}
+                    ctx = {
+                        "target_tokens": team.get("total_tokens") if team.get("tokens_complete") else None,
+                        "prior_tokens": base.get("total_tokens") if base.get("tokens_complete") else None,
+                    }  # fmt: skip
+                res[a.name] = await run_arm(a, judge, item, search, on_call=hook, context=ctx)
                 res[a.name]["completed_at"] = now_iso()
                 metadata["progress"]["running_arm"] = None
                 save(f"{item['id']}:{a.name}")
-            pw = []
-            for n in names[1:]:
-                hook = track(item["id"], f"pairwise:{n}")
-                pw.append(await pairwise(judge, item, res[BASELINE], res[n], rng, on_call=hook))
+            comps = []
+            for x, y in pairs_for(names):
+                hook = track(item["id"], f"pairwise:{x}:{y}")
+                comps.append(await compare(judge, item, res, x, y, rng, on_call=hook))
             metadata["progress"]["running_arm"] = None
             rows.append(
                 {
@@ -839,7 +1109,7 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
                     "field": item.get("field"),
                     "missing_info": item.get("missing_info", False),
                     "arms": res,
-                    "pairwise": pw,
+                    "comparisons": comps,
                     "completed_at": now_iso(),
                 }
             )
@@ -874,16 +1144,20 @@ def print_table(report: dict[str, Any], path: Path) -> None:
         ("unsup", "mean_unsupported_rate"),
         ("kp_cov*", "mean_key_point_coverage_heuristic"),
         ("uncert*", "uncertainty_handled_heuristic"),
-        ("W/L/T", None),
+        ("vsA W/L/T/split", None),
     ]
     lines = ["  ".join(f"{c:>18}" if i == 0 else f"{c:>8}" for i, (c, _) in enumerate(cols))]
     for name, s in report["summary"].items():
-        pw = s.get("pairwise_vs_baseline")
-        wlt = f"{pw['wins']}/{pw['losses']}/{pw['ties']}" if pw else "-"
+        pw = s.get("pairwise", {}).get(BASELINE)
+        wlt = (f"{pw['stable_wins']}/{pw['stable_losses']}/{pw['stable_ties']}/"
+               f"{pw['position_sensitive']}" if pw else "-")  # fmt: skip
         vals = [name] + [f(s[k]) for _, k in cols[1:-1]] + [wlt]
         lines.append("  ".join(f"{v:>18}" if i == 0 else f"{v:>8}" for i, v in enumerate(vals)))
     print("\n".join(lines))
-    print("* heuristic.  W/L/T = pairwise vs baseline (judge order randomised).")
+    print(
+        "* heuristic.  vsA = stable wins/losses/ties and position-sensitive pairs against "
+        "the baseline, each pair judged in both orders."
+    )
     for name, s in report["summary"].items():
         j = s["unsupported_judge"]
         if j["failed"] or j["partial"] or j["not_run"]:
@@ -891,11 +1165,18 @@ def print_table(report: dict[str, Any], path: Path) -> None:
                 f"unsupported judge {name}: {j['completed']} completed, {j['partial']} partial, "
                 f"{j['failed']} failed, {j['not_run']} not run (failures excluded, not counted as 0)"
             )
-        pw = s.get("pairwise_vs_baseline")
-        if pw and pw["not_judged"]:
+        for other, pw in s.get("pairwise", {}).items():
+            if pw["unjudged"] or pw["not_run"]:
+                print(
+                    f"pairwise {name} vs {other}: {pw['unjudged']} unjudged (judge failed), "
+                    f"{pw['not_run']} not run (arm failed or team fallback); not ties or losses"
+                )
+        if s.get("fallback_rate"):
+            print(f"team {name}: fallback rate {s['fallback_rate']} (never judged as team answers)")
+        if name == EQUAL and s.get("budget", {}).get("unmatched"):
             print(
-                f"pairwise {name}: {pw['not_judged']} not judged ({pw['judge_failed']} judge "
-                f"failures, {pw['arm_failed']} arm failures); not counted as ties or losses"
+                f"equal_budget: {s['budget']['unmatched']} item(s) outside the "
+                f"{equal_budget.TOLERANCE:.0%} budget tolerance (not equal-budget comparisons)"
             )
     for name, d in report["disclosure"].items():
         if isinstance(d, dict) and "call_ratio_vs_baseline" in d:
@@ -918,6 +1199,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ablations", help=f"comma-separated or 'all'; from {sorted(ABLATIONS)}")
     ap.add_argument("--provider", choices=["mock"], help="force every arm and the judge to mock")
     ap.add_argument("--resume", help="earlier result/checkpoint file to continue from")
+    ap.add_argument(
+        "--no-equal-budget",
+        action="store_true",
+        help="skip arm C (development runs only; a primary run needs all three arms)",
+    )
     args = ap.parse_args(argv)
     report, path = asyncio.run(run(args))
     print_table(report, path)

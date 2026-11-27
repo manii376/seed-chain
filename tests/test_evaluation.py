@@ -30,7 +30,7 @@ def test_output_structure_and_no_secrets(tmp_path, monkeypatch, capsys):
     assert set(rep) == {"metadata", "rows", "summary", "disclosure"}
     md = rep["metadata"]
     assert md["mock"] is True and "not evidence" in md["note"]
-    assert set(md["arms"]) == {"baseline", "team", "team-no_revision"}
+    assert set(md["arms"]) == {"baseline", "team", "equal_budget", "team-no_revision"}
     assert md["arms"]["baseline"]["base_url"] == "https://example.com/v1"
     assert len(rep["rows"]) == 2
     for row in rep["rows"]:
@@ -40,10 +40,12 @@ def test_output_structure_and_no_secrets(tmp_path, monkeypatch, capsys):
             assert arm["estimated_cost_usd"] is None  # no prices configured
             assert 0 <= arm["unsupported"]["unsupported_rate"] <= 1
         assert "claim_support_coverage" in row["arms"]["team"]["team"]
-        assert len(row["pairwise"]) == 2
+        pairs = [c["pair"] for c in row["comparisons"]]  # A-B, A-C, B-C, then the ablation
+        assert pairs == [["baseline", "team"], ["baseline", "equal_budget"],
+                         ["team", "equal_budget"], ["baseline", "team-no_revision"]]  # fmt: skip
     t = rep["disclosure"]["team"]
     assert t["call_ratio_vs_baseline"] > 1
-    assert rep["summary"]["team"]["pairwise_vs_baseline"]["ties"] == 2
+    assert rep["summary"]["team"]["pairwise"]["baseline"]["stable_ties"] == 2  # mock judge
     assert "MOCK RUN" in capsys.readouterr().out
 
 
@@ -57,12 +59,16 @@ def test_position_randomisation_maps_winner_to_arm(tmp_path, monkeypatch):
         harness, "make_provider", lambda cfg, r=2: MockProvider({"pairwise_judge": judge})
     )
     rep = json.loads(_run(tmp_path, monkeypatch, "--ablations", "no_revision", "--seed", "1"))
-    pws = [p for row in rep["rows"] for p in row["pairwise"]]
-    assert {p["positions"]["A"] == p["team_arm"] for p in pws} == {True, False}  # both orders seen
-    for p in pws:
-        assert p["winner_arm"] == p["team_arm"]
-        assert p["positions"][p["winner_position"]] == p["team_arm"]
-    assert rep["summary"]["team"]["pairwise_vs_baseline"]["wins"] == 2
+    every = [c for row in rep["rows"] for c in row["comparisons"]]
+    assert {c["first_positions"]["A"] == c["pair"][0] for c in every} == {True, False}  # random
+    comps = [c for c in every if "team" in c["pair"]]
+    for c in comps:
+        assert {j["positions"]["A"] for j in c["judgments"]} == set(c["pair"])  # both orders
+        for j in c["judgments"]:
+            assert j["winner_arm"] == "team" and j["positions"][j["winner_position"]] == "team"
+        assert c["outcome"] in ("stable_x", "stable_y") and c["winner_arm"] == "team"
+    assert rep["summary"]["team"]["pairwise"]["baseline"]["stable_wins"] == 2
+    assert rep["summary"]["team"]["pairwise"]["equal_budget"]["stable_wins"] == 2
 
 
 def test_map_winner_and_order_pair():
