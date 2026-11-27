@@ -39,9 +39,16 @@ Details and test results: `docs/MCP_DEPLOYABILITY_REPORT.md`.
 - The application is **not deployable as a public judge endpoint today**. There is no public host,
   no HTTPS, and the only real model configuration is Ollama on the developer laptop
   (`http://localhost:11434/v1`).
-- Sources are claim-level evidence (type, detail, dependencies, verification). There are **no
-  source URLs**: search is off, the SearXNG path is untested, and search results are not
-  persisted in any trace.
+- Sources are claim-level evidence (type, detail, dependencies, verification). With search on,
+  retrieved results are stored in the trace as `S1…` (title, http(s) URL, snippet, who saw them)
+  and linked to the claims that cite them (tested with mocked search responses). With search off,
+  the default, there are no source URLs, and the SearXNG backend has never been run against a real
+  instance.
+
+> **Update 2026-11-28 (branch `railway-volume-hardening`):** corrected four stale statements
+> (transport type, request body limit, interrupted-job status, search-result storage). Added the
+> container entry point that makes root-owned volumes (Railway) writable while the server runs as
+> UID 10001. See `docs/MP5_PREDEPLOYMENT_HARDENING.md`. Nothing is deployed.
 - The repository is private and not yet shared with `tech@seedglobaleducation.com`.
 
 ## Evidence collected in this audit
@@ -75,7 +82,7 @@ the laptop, via the evaluation harness, **not** via the MCP server).
 | 4. No login, password, key or token (code) | No auth provider, token verifier or API-key check is configured. `initialize` without any header succeeded. | `server.py:103` (no `auth=`); E3, E4 | COMPLIANT | Keep it that way. |
 | 4. No login, password, key or token (public) | — | — | NOT VERIFIED | Make sure the platform does not add auth (some default to private services). Test with a client that sends no headers. |
 | 5. No permission errors when judges call tools | The container binds `0.0.0.0` (`SEED_HOST`), so the SDK's localhost-only Host/Origin check (421/403) is off; local development keeps `127.0.0.1`. The 421 case is reproduced and the `0.0.0.0` case passes in `tests/test_http.py`. No auth anywhere. | `Dockerfile`; `server.py` `create_http_app`; `tests/test_http.py` | NOT VERIFIED | Re-verify on the public URL with a client that sends no headers. |
-| 6. Streamable HTTP transport | `--transport streamable-http` (SDK default path `/mcp`, stateful sessions, SSE responses). | `server.py:127,140`; E3 | COMPLIANT | Re-verify through the public proxy (no SSE buffering). |
+| 6. Streamable HTTP transport | `--transport streamable-http` at `/mcp`, **stateless** (`stateless_http=True`) with **plain JSON responses** (`json_response=True`); GET `/mcp` returns 405, since no event stream is needed. | `server.py:127,140`; E3 | COMPLIANT | Re-verify through the public proxy (no SSE buffering). |
 | 7. Every tool works and returns a clear result or error | All three work with the mock provider over HTTP. Errors are clear strings. Domain errors come back as `{"error": ...}` with `isError: false`. No real model has ever been called through the MCP server. | `server.py:67-99`; `tests/test_server.py`; E3, E8 | PARTIALLY COMPLIANT | One end-to-end real-model run through the server; optionally raise `ToolError` so domain errors set `isError: true`. |
 | 8. No crashing or hanging | Per-call timeout, bounded retries, 300-call job budget, 900 s job timeout, bounded queue, crash → generic `internal error (<Type>)`. Not load-tested. The measured local Qwen3:4B team run (2,821.8 s) would hit the 900 s job timeout (fails cleanly, does not hang). | `server.py:52-65`; `provider.py`; `tests/test_server.py:85-102`; E6 | PARTIALLY COMPLIANT | Measure team-job time on the chosen hosted model and set `SEED_JOB_TIMEOUT_S`; concurrent-job smoke test on the public URL. |
 | 9. Tools over ~30 s return a job ID immediately | `solve`/`baseline` create the job and return; the pipeline runs in a background task. Holds only while `SEED_SOLVE_WAIT_S` < 30 (default 0). | `server.py:67-80`; E3, E6 | COMPLIANT | Keep `SEED_SOLVE_WAIT_S=0` in production. |
@@ -119,7 +126,7 @@ failed-job traces, queued state, payload size) and in deployment, not in the too
 | Output formats | Structured JSON plus text. Traces above `SEED_MAX_TRACE_BYTES` (40,000) replace their largest sections with explicit stubs and a `truncated` notice; `trace(job_id, section, page)` pages them back. Measured mock sizes are in `docs/MCP_DEPLOYABILITY_REPORT.md`. Real-model sizes not measured. | `trace_view.py`; `server.py` `trace` | COMPLIANT | Measure one real trace after deployment. |
 | Error handling | Clear strings; internals never leak; SDK validation errors set `isError`. | `server.py:63-65`; `tests/test_server.py:85-93`; E8 | COMPLIANT | — |
 | Long-running job handling | Background `asyncio` task per job, semaphore on running jobs, queue cap `4 × SEED_CONCURRENCY`. Jobs live in the server process, so the host must be one always-on instance. | `server.py:35-80` | COMPLIANT | Host must not scale to zero or throttle CPU between requests. |
-| SQLite persistence | WAL, parameterised SQL, events written as stages finish. Completed jobs survived a restart. | `store.py`; E3 | COMPLIANT | On the host: SQLite on a persistent volume, one process. |
+| SQLite persistence | WAL, parameterised SQL, events written as stages finish. Completed jobs survived a restart, including in CI on a root-owned bind mount with the container started as root (Railway's model): the entry point gives `/data` to 10001 and drops root. | `store.py`; `seed_chain/entrypoint.py`; `tests/test_entrypoint.py`; E3 | COMPLIANT | On the host: SQLite on a persistent volume, one process. |
 | Job status transitions | `queued` → `running` (only when a worker starts) → `completed` / `failed` / `interrupted`; terminal states never overwritten; old databases migrated in place. | `store.py`; `tests/test_lifecycle.py` | COMPLIANT | — |
 | Automated HTTP tests | `tests/test_http.py` runs the production ASGI app over real HTTP with the official client; CI runs it as its own step and also builds the container and smoke-tests it. | `tests/test_http.py`; `.github/workflows/ci.yml` | COMPLIANT | — |
 | MCP Inspector for local testing | Not installed; Node is available. | E11 | NOT VERIFIED | Optional: `npx @modelcontextprotocol/inspector` (downloads the package). |
@@ -142,7 +149,7 @@ failed-job traces, queued state, payload size) and in deployment, not in the too
 | No login page, judge API key, bearer token or permission blocking | None in the app. | `server.py:103`; E3 | COMPLIANT | Keep platform auth off; re-verify publicly. |
 | No IP or country blocking | None in the app; platform or WAF settings unknown. | — | NOT VERIFIED | Check the chosen platform's defaults. |
 | Upstream model credentials stay server-side | `SecretStr`, sent only as `Authorization` to the configured base URL. Error text carries only HTTP status or exception type. The key is never in traces. A fallback key is never sent to a different base URL. | `config.py:14,72-73`; `provider.py:89-141`; `tests/test_security.py:84`; `tests/test_server.py:85-93` | COMPLIANT | Store the key in the platform's secret store, never in the image. |
-| Input size limits | 20,000-character prompt; SDK 4 MB request body; `job_id` 10–64 characters. | `server.py:68-71,96`; SDK `transport_security.py:15` | COMPLIANT | — |
+| Input size limits | 20,000-character prompt; HTTP request body capped at `SEED_MAX_REQUEST_BYTES` (default 262,144 bytes, HTTP 413 above it); `job_id` 10–64 characters. | `server.py` `start`/`trace`/`create_http_app`; `config.py`; `tests/test_http.py` | COMPLIANT | — |
 | Job execution budgets | 300 calls per job, 6 tasks, 40 claims, 1 communication round, 2 revisions, per-call and per-job timeouts. | `config.py:24-39` | COMPLIANT | — |
 | Global spend cap (no-auth endpoint) | `SEED_MAX_JOBS_PER_DAY` (default 100, persistent, per UTC day, atomic) bounds daily model calls to jobs × `SEED_MAX_CALLS_PER_JOB`. A provider-side hard limit is still needed: anyone can use up the daily quota. | `store.py` `create`; `server.py` `start` | PARTIALLY COMPLIANT | Set a hard spending limit on the provider account (external configuration). |
 | Queue capacity | `4 × SEED_CONCURRENCY` jobs in the process. | `server.py:72-73`; `tests/test_security.py:94`; E6 | COMPLIANT | — |
@@ -204,8 +211,10 @@ claim it also shows whether the evidence was given in the prompt, calculated (an
 derived from other claims, model knowledge, or an assumption, and whether a blind verifier
 independently agreed. That is useful for self-contained tasks, where the data is in the prompt. It
 is not a citation of external sources. For research tasks that need web sources you must configure
-`SEED_SEARCH=searxng` and `SEED_SEARCH_URL` (a reachable SearXNG instance with JSON output). That
-path has no test, and its results are not stored in the trace today.
+`SEED_SEARCH=searxng` and `SEED_SEARCH_URL` (a reachable SearXNG instance with JSON output).
+Retrieved results are stored in the trace (`sources`, `source_retrieval`) and linked to claims;
+this is tested with mocked search responses (`tests/test_provenance.py`). A real SearXNG instance
+has never been tested.
 
 ## 7. Asynchronous execution
 
@@ -217,7 +226,7 @@ path has no test, and its results are not stored in the trace today.
 | 7. Final answer and trace stay accessible | In SQLite indefinitely; survived a restart. | E3 | COMPLIANT | Persistent volume on the host (NOT VERIFIED there). |
 | `baseline` follows the same pattern | Yes. | E3, E6 | COMPLIANT | — |
 | Persistence across restart | Completed and failed jobs persist; running jobs are not resumed. | `store.py:47-52` | COMPLIANT | — |
-| Interrupted jobs reported honestly | Marked `failed` with `interrupted: server restarted`. | `tests/test_store.py:27` | COMPLIANT | — |
+| Interrupted jobs reported honestly | Status `interrupted` (a terminal state, `done: true`) with error `interrupted: the server restarted before this job finished` (or `... shut down ...`), plus `partial_result` when anything was recorded. | `store.py` startup recovery; `server.py` `_run`; `tests/test_lifecycle.py` | COMPLIANT | — |
 | Real-model duration fits the job timeout | Local Qwen3:4B team arm: 2,821.8 s (~47 min) vs a 900 s default timeout. | `docs/REAL_MODEL_SMOKE_TEST.md` | NOT VERIFIED | Measure on the hosted model; set `SEED_JOB_TIMEOUT_S` with margin. |
 
 ## 8. GitHub and submission

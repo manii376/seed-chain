@@ -17,7 +17,9 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - name: Unit tests
-        run: pytest -q --ignore=tests/test_http.py
+        env:
+          SEED_TEST_ROOT: "1" # runs the root-owned volume tests in tests/test_entrypoint.py via sudo
+        run: pytest -q -rs --ignore=tests/test_http.py
       - name: MCP Streamable HTTP integration tests
         env:
           CI: "true" # also enables the 0.0.0.0 bind test
@@ -95,6 +97,41 @@ jobs:
           code="$(docker inspect -f '{{.State.ExitCode}}' seed-chain)"
           echo "exit code: $code"
           test "$code" = "0"
+      - name: Railway-style root-owned volume (started as root, server runs as 10001)
+        run: |
+          sudo mkdir /tmp/railway-data
+          sudo chown root:root /tmp/railway-data && sudo chmod 755 /tmp/railway-data
+          sudo touch /tmp/railway-outside   # a host file next to the volume: must stay root-owned
+          docker run -d --name seed-railway --user 0 -e SEED_PROVIDER=mock -p 8000:8000 \
+            -v /tmp/railway-data:/data seed-chain:ci
+          python "$RUNNER_TEMP/wait_ready.py"
+          python "$RUNNER_TEMP/job_check.py" > "$RUNNER_TEMP/railway_job"
+          docker exec seed-railway sh -c 'grep -E "^(Uid|Gid|Groups):" /proc/1/status'
+          test "$(docker exec seed-railway awk '/^Uid:/{print $2,$3,$4,$5}' /proc/1/status)" = "10001 10001 10001 10001"
+          test "$(docker exec seed-railway awk '/^Gid:/{print $2,$3,$4,$5}' /proc/1/status)" = "10001 10001 10001 10001"
+          test "$(sudo stat -c '%u:%g %a' /tmp/railway-data)" = "10001:10001 750"
+          test "$(sudo stat -c '%u' /tmp/railway-data/seed_chain.db)" = "10001"
+          test "$(sudo stat -c '%u' /tmp/railway-outside)" = "0"
+      - name: Railway-style volume keeps the database across a restart
+        run: |
+          docker restart seed-railway
+          python "$RUNNER_TEMP/wait_ready.py"
+          python "$RUNNER_TEMP/job_check.py" "$(cat "$RUNNER_TEMP/railway_job")"
+          docker stop seed-railway
+          test "$(docker inspect -f '{{.State.ExitCode}}' seed-railway)" = "0"
+      - name: Without root, a root-owned volume fails fast with a clear error
+        run: |
+          sudo mkdir /tmp/root-only && sudo chown root:root /tmp/root-only && sudo chmod 755 /tmp/root-only
+          set +e
+          timeout 60 docker run --name seed-noroot -e SEED_PROVIDER=mock -v /tmp/root-only:/data seed-chain:ci
+          code=$?
+          set -e
+          echo "exit code: $code"
+          test "$code" = "1"
+          docker logs seed-noroot 2>&1 | grep -q "mount a writable volume there"
       - name: Container logs
         if: failure()
-        run: docker logs seed-chain || true
+        run: |
+          docker logs seed-chain || true
+          docker logs seed-railway || true
+          docker logs seed-noroot || true
