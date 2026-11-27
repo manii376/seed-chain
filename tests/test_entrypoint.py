@@ -150,12 +150,14 @@ def test_nothing_outside_data_and_no_symlink_target_is_touched(base):
     sudo("touch", str(base / "outside.txt"), str(data / "sub" / "nested.txt"),
          str(data / "other.txt"))  # fmt: skip
     sudo("ln", "-s", str(base / "outside.txt"), str(data / "seed_chain.db-wal"))
+    sudo("touch", str(base / "linked.txt"))
+    sudo("ln", str(base / "linked.txt"), str(data / "seed_chain.db"))  # hard link
     run_as_root(f"""
         from seed_chain.entrypoint import prepare_data_dir
         prepare_data_dir({str(data)!r})
     """)
     assert owner(data) == (UID, UID)
-    for untouched in (base / "outside.txt", data / "sub", data / "sub" / "nested.txt",
+    for untouched in (base / "outside.txt", base / "linked.txt", data / "sub", data / "sub" / "nested.txt",
                       data / "other.txt"):  # fmt: skip
         assert owner(untouched) == (0, 0), untouched
     assert owner(base) != (UID, UID)

@@ -42,9 +42,12 @@ def prepare_data_dir(data_dir: str = DATA_DIR, uid: int = APP_UID, gid: int = AP
         os.fchmod(fd, 0o750)
         for name in DB_FILES:
             try:
-                os.chown(name, uid, gid, dir_fd=fd, follow_symlinks=False)
+                f = os.stat(name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
                 continue
+            # only plain, singly linked files: a symlink or a hard link could hand over another file
+            if stat.S_ISREG(f.st_mode) and f.st_nlink == 1:
+                os.chown(name, uid, gid, dir_fd=fd, follow_symlinks=False)
     except OSError as e:
         raise StartupError(f"cannot give {data_dir} to {uid}:{gid}: {e.strerror}") from None
     finally:
