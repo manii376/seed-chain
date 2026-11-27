@@ -209,14 +209,31 @@ Details: [docs/architecture.md](docs/architecture.md).
 ```bash
 seed-chain-preflight                                          # offline config check (no calls)
 seed-chain-eval --provider mock --limit 2                     # offline dry run (numbers meaningless)
-seed-chain-eval                                               # Experiment A: both arms on SEED_*
+seed-chain-eval                                               # three arms, all on SEED_* (not run yet)
 seed-chain-eval --ablations all                               # one extra team arm per ablation
 ```
 
+**Three arms, judged blind in both orders** (full protocol: [docs/EVALUATION_PROTOCOL.md](docs/EVALUATION_PROTOCOL.md)):
+
+- A, the standard baseline: one direct answer.
+- B, the Seed Chain team.
+- C, the equal-budget baseline: the same single model writes independent candidates and picks
+  one itself, using about the same total tokens as B on that item (within 5%, or the item is
+  marked `budget_matched: false`).
+
+Every pair (A–B, A–C, B–C) is judged twice with neutral labels, once in each order. The result
+for a pair is one of: a stable win, a stable tie, position-sensitive, unjudged or not run. A team
+fallback to the baseline is never judged or scored as a team answer; it is reported as
+`fallback_rate`. All answers share one answer format (`prompts/shared/answer_format.md`).
+
 Prompts are in `benchmarks/prompts.jsonl`. These are public examples from unrelated fields, not the
-judges' prompts. Results are written to `results/<timestamp>.json`, covering unsupported-sentence
-rate, key-point coverage, uncertainty handling, claim support coverage, contradictions, revision
-effectiveness, latency, calls, tokens, cost and a blind pairwise verdict with randomised order.
+judges' prompts. Results are written to `results/<timestamp>.json`, covering:
+
+- unsupported-sentence rate;
+- key-point, caveat and constraint coverage heuristics, and an optional reference-pattern match;
+- uncertainty handling, claim support coverage, contradictions and revision effectiveness;
+- latency, calls, tokens and cost, generation and judging kept separate;
+- per-pair blind outcomes, with the order-reversal disagreement rate.
 Compute differences between the arms are disclosed in the output.
 
 The same file is a checkpoint. It is created when the run starts and rewritten atomically (temp

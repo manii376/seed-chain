@@ -456,7 +456,9 @@ routing, reasoning or budget.
 - The default is also the maximum: `SEED_MAX_CALLS_PER_JOB` above 120 is a startup error.
 - A team job spends three calls per verified claim (question writer, blind verifier, comparer)
   plus planning, extraction, specialists and writing. A mock job with 7 claims made 38 calls; at
-  the 40-claim cap (`SEED_MAX_CLAIMS`), verification alone would need about 120.
+  the former 40-claim cap, verification alone would have needed about 120, so MP9 lowered
+  `SEED_MAX_CLAIMS` to 24 and made startup refuse limits whose first verification pass
+  (8 + 2 x tasks + 3 x claims = 92 by default) exceeds the call budget.
 - The team then stops and the answer discloses the baseline instead (`fallback`), which is
   recorded in the result.
 - Measure real call counts on the first approved job. Lowering `SEED_MAX_CLAIMS` reduces calls.
