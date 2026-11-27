@@ -232,12 +232,17 @@ def pairwise_judge(v: dict[str, str]) -> object:
     return {"winner": "tie", "reason": "Mock judge does not assess quality."}
 
 
+def self_consistency_selector(v: dict[str, str]) -> object:
+    return {"selected": 1, "reason": "Mock selector picks the first candidate."}
+
+
 DEFAULT_HANDLERS: dict[str, Handler] = {
     f.__name__: f
     for f in (
         lead_planner, generalist_answer, claim_extractor, specialist_worker, gap_answerer,
         question_writer, blind_verifier, comparer, consistency_checker, revision_worker,
         closed_book_writer, leak_checker, unsupported_claim_judge, pairwise_judge,
+        self_consistency_selector,
     )
 }  # fmt: skip
 

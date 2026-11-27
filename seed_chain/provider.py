@@ -58,6 +58,7 @@ class LLMRequest:
     max_tokens: int
     json_mode: bool = False
     variables: dict[str, str] = field(default_factory=dict)  # only read by MockProvider
+    seed: int | None = None  # per-call seed (arm C candidates); None: the configured seed
 
 
 @dataclass
@@ -169,8 +170,9 @@ class OpenAICompatibleProvider:
             "temperature": req.temperature,
             "max_tokens": req.max_tokens,
         }
-        if self.cfg.seed is not None:
-            body["seed"] = self.cfg.seed
+        seed = req.seed if req.seed is not None else self.cfg.seed
+        if seed is not None:
+            body["seed"] = seed
         if req.json_mode and self.cfg.json_mode:
             body["response_format"] = {"type": "json_object"}
         routing = self.openrouter_fields()
@@ -402,6 +404,7 @@ class Runner:
         json_mode: bool,
         extra: str = "",
         attempt: int = 1,
+        seed: int | None = None,
     ) -> tuple[str, dict[str, Any]]:
         if self.usage.calls >= self.max_calls:
             raise BudgetExceeded(f"call budget of {self.max_calls} exhausted")
@@ -414,11 +417,13 @@ class Runner:
             max_tokens=self.cfg.max_tokens,
             json_mode=json_mode,
             variables=variables,
+            seed=seed,
         )
         self.usage.calls += 1
         self.usage.by_agent[name] = self.usage.by_agent.get(name, 0) + 1
         rec: dict[str, Any] = {"seq": self.usage.calls, "agent": name, "attempt": attempt,
-                               "model": self.cfg.model, "json_mode": json_mode}  # fmt: skip
+                               "model": self.cfg.model, "json_mode": json_mode,
+                               "seed": seed if seed is not None else self.cfg.seed}  # fmt: skip
         async with self._sem:
             t0 = time.perf_counter()  # provider time only, not the wait for a concurrency slot
             try:
@@ -460,8 +465,8 @@ class Runner:
             cost_reported=c.cost,
         )
 
-    async def text(self, name: str, variables: dict[str, str]) -> str:
-        text, rec = await self._call(name, variables, json_mode=False)
+    async def text(self, name: str, variables: dict[str, str], seed: int | None = None) -> str:
+        text, rec = await self._call(name, variables, json_mode=False, seed=seed)
         if not text.strip():  # any provider (mock included): an empty answer is never a success
             rec["failure"] = IncompleteOutput.kind
             self._settle(rec, "provider_error", f"{name}: no usable answer: empty content")

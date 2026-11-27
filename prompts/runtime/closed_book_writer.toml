@@ -14,6 +14,8 @@ Rules:
 - Put assumptions only in "assumptions_section", citing the assumption ids. If there are none, use [].
 - If the claims do not answer part of the request, write a sentence saying that part is not established, citing the closest relevant claim.
 
+{{ANSWER_FORMAT}}
+
 Output: return only one JSON object, no prose, no code fences:
 {"answer": [{"sentence": str, "claims": ["C1"]}], "assumptions_section": [{"sentence": str, "claims": ["C12"]}]}
 '''

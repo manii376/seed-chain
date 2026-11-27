@@ -41,6 +41,14 @@ class PairwiseVerdict(BaseModel):
     reason: str
 
 
+class SelectorVerdict(BaseModel):
+    """Arm C's self-consistency choice: a candidate number, never new text."""
+
+    model_config = ConfigDict(extra="forbid")
+    selected: int
+    reason: str
+
+
 class ClaimRecord(BaseModel):
     """Full history of one claim through the pipeline (returned in the trail)."""
 

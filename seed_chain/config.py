@@ -81,7 +81,7 @@ class Settings(BaseModel):
     model: ModelConfig = Field(default_factory=ModelConfig)
     max_prompt_chars: int = 20_000
     max_tasks: int = 6
-    max_claims: int = 40
+    max_claims: int = 24  # with max_tasks 6: first pass 92 calls <= 120 (see first_pass_calls)
     concurrency: int = 4
     max_calls_per_job: int = Field(default=HARD_MAX_CALLS_PER_JOB, ge=1, le=HARD_MAX_CALLS_PER_JOB)
     max_jobs_per_day: int = 100  # accepted solve+baseline jobs per UTC day; 0 disables the limit
@@ -167,6 +167,16 @@ def model_from_env(prefix: str = "SEED_", fallback: ModelConfig | None = None) -
     return ModelConfig.model_validate(base)
 
 
+def first_pass_calls(max_tasks: int, max_claims: int) -> int:
+    """Model calls of a team job that verifies every claim once, with no JSON re-asks, no
+    revision and no gap answering: planner, draft, extractor, writer, leak checker (5), up to
+    three consistency checks (3), each task's specialist run and one re-run after
+    communication (2 per task), and question writer, blind verifier and comparer per claim
+    (3 per claim). The per-job call budget must cover at least this; what it does not cover
+    (revisions, gap answers, re-asks) ends in the disclosed baseline fallback."""
+    return 8 + 2 * max_tasks + 3 * max_claims
+
+
 def judge_from_env(default: ModelConfig) -> ModelConfig:
     """The evaluation judge: SEED_JUDGE_* over `default`, but with its own defaults (OpenRouter,
     DEFAULT_JUDGE_MODEL) and never the application's key: it gets SEED_JUDGE_API_KEY or nothing,
@@ -210,6 +220,12 @@ def load_settings() -> Settings:
         raise ValueError(
             f"SEED_MAX_CALLS_PER_JOB must be between 1 and {HARD_MAX_CALLS_PER_JOB}, "
             f"got {s.max_calls_per_job}"
+        )
+    if (need := first_pass_calls(s.max_tasks, s.max_claims)) > s.max_calls_per_job:
+        raise ValueError(
+            f"SEED_MAX_TASKS={s.max_tasks} and SEED_MAX_CLAIMS={s.max_claims} need {need} calls "
+            f"for one verification pass, more than SEED_MAX_CALLS_PER_JOB={s.max_calls_per_job}; "
+            "lower the tasks or claims (the call budget cannot exceed 120)"
         )
     for field, key in {
         "db_path": "SEED_DB_PATH",

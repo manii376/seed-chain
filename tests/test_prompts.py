@@ -6,7 +6,7 @@ from seed_chain.prompts import PROMPT_DIR, PROMPT_NAMES, load_prompt, wrap_data
 
 
 def test_all_prompt_files_load():
-    assert len(PROMPT_NAMES) == 14
+    assert len(PROMPT_NAMES) == 15  # MP9 added self_consistency_selector (evaluation arm C)
     assert {p.stem for p in PROMPT_DIR.glob("*.toml")} == set(PROMPT_NAMES)
     for name in PROMPT_NAMES:
         p = load_prompt(name)

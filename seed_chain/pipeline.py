@@ -414,10 +414,16 @@ class Pipeline:
             # The team could not finish: the (disclosed, unverified) baseline is the best available.
             st.warnings.append(f"team pipeline stopped: {e}")
             self.emit("fallback", reason=str(e))
+            stage = next((k for k, v in st.stages.items() if v.get("status") == "running"), None)
+            fallback = {"used": "baseline", "reason": str(e),
+                        "kind": "budget" if isinstance(e, BudgetExceeded) else "provider_error",
+                        "stage": stage, "calls_used": self.r.usage.calls}  # fmt: skip
             return {
                 **base,
                 "status": "completed",
-                "fallback": {"used": "baseline", "reason": str(e)},
+                # NOT a team answer: the baseline draft is returned so API users still get one
+                "outcome": {"team": "fallback", **fallback},
+                "fallback": fallback,
                 "final_answer": None,
                 "final_text": baseline,
                 **self._trail(st, error=str(e)),
@@ -427,6 +433,7 @@ class Pipeline:
         return {
             **base,
             "status": "completed",
+            "outcome": {"team": "completed", "calls_used": self.r.usage.calls},
             "fallback": None,
             "final_answer": final.model_dump(),
             "final_text": render_text(final, self._cited_sources(final, st)),

@@ -32,7 +32,9 @@ PROMPT_NAMES = (
     "leak_checker",
     "unsupported_claim_judge",
     "pairwise_judge",
+    "self_consistency_selector",
 )
+SHARED_FORMAT_TOKEN = "{{ANSWER_FORMAT}}"  # noqa: S105 - a template marker, not a secret
 _VAR = re.compile(r"\{\{(\w+)\}\}")
 
 
@@ -68,7 +70,7 @@ def load_prompt(name: str, directory: Path = PROMPT_DIR) -> RuntimePrompt:
         name=data["name"],
         purpose=data["purpose"],
         temperature=float(data["temperature"]),
-        system=data["system"],
+        system=_inject_format(data["system"]),
         user_template=data["user_template"],
         output_contract=data["output_contract"],
         failure_modes=list(data.get("failure_modes", [])),
@@ -77,6 +79,14 @@ def load_prompt(name: str, directory: Path = PROMPT_DIR) -> RuntimePrompt:
             for t in data.get("test_cases", [])
         ],
     )
+
+
+def _inject_format(system: str) -> str:
+    if SHARED_FORMAT_TOKEN not in system:
+        return system
+    from seed_chain.answer_format import INSTRUCTION  # one source for prompts and the normaliser
+
+    return system.replace(SHARED_FORMAT_TOKEN, INSTRUCTION)
 
 
 _TAG = re.compile(r"<\s*/?\s*data\b[^>]*>", re.IGNORECASE)

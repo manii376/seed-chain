@@ -522,6 +522,9 @@ def test_calls_per_job_default_to_and_cannot_exceed_120(env):
             load_settings()
     with pytest.raises(ValueError):
         Settings(max_calls_per_job=121)
-    env.setenv("SEED_MAX_CALLS_PER_JOB", "40")
+    env.setenv("SEED_MAX_CALLS_PER_JOB", "40")  # MP9: below one verification pass (92 calls)
+    with pytest.raises(ValueError, match="need 92 calls for one verification pass"):
+        load_settings()
+    env.setenv("SEED_MAX_CALLS_PER_JOB", "100")
     svc = JobService(load_settings(), provider=MockProvider(), store=Store(":memory:"))
-    assert svc._pipeline("job").r.max_calls == 40
+    assert svc._pipeline("job").r.max_calls == 100
