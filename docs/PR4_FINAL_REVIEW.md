@@ -1,12 +1,11 @@
 # PR #4 final review
 
 PR: https://github.com/manii376/seed-chain/pull/4 (branch `mcp-deployability`)
-Reviewed: `330b10b` (as submitted). Fixes from this review: `03259c4`. This file is added in the
-commit after `03259c4`.
-Date: 2026-11-28
+Reviewed: `330b10b` (as submitted). Fixes from this review: `03259c4`. Final PR head: `cc915e9`.
+Merged into `main` as `6fd91d9` (normal merge commit) on 2026-11-28.
 
-**Verdict: safe to merge.** **Not yet ready for public deployment.** The external requirements in
-section 7 are still open.
+**Status: merged; post-merge checks pass (section 10).** **Not deployed, and not yet ready for public
+deployment.** The external requirements in section 7 are still open.
 
 ## 1. PR state
 
@@ -156,5 +155,54 @@ Accepted and documented (not fixed):
 
 ## 9. Delivery decision
 
-PR #4 is **safe to merge** once CI passes on the fix commits. It has not been merged automatically.
-It has not been deployed publicly, and nothing was purchased.
+PR #4 was judged safe to merge once CI passed on the fix commits. CI did pass, and it was then
+merged (section 10). It has not been deployed publicly, and nothing was purchased.
+
+## 10. Merge and post-merge verification
+
+**Pre-merge checks**
+- The PR head was still `cc915e9`, with no commits added after the review.
+- `main` was unchanged at `71ed036`.
+- Merge state was `CLEAN`.
+- No secrets were found in tracked files or in the PR's commits. `.env.example` has an empty
+  `SEED_API_KEY`.
+
+**Merge**
+- `gh pr merge 4 --merge --match-head-commit cc915e9` created merge commit `6fd91d9`, with parents
+  `71ed036` and `cc915e9`.
+- There was no squash, no force-push, and no branch was deleted.
+- Local `main` was fast-forwarded to `origin/main` (`6fd91d9`).
+
+**CI, verified in CI**
+- PR head `cc915e9` (run 46057044924): `test` and `container` both succeeded.
+- Merge commit `6fd91d9` (run 46057490379): both jobs succeeded.
+  - `test`: Ruff clean; 417 passed, 1 skipped, then 17 passed (HTTP and Docker tests).
+  - `container`: build succeeded, smoke test `OK`, container restart kept the completed job, and
+    `docker stop` exited with `exit code: 0`.
+
+**Verified locally on `main` at `6fd91d9`** (Windows, project venv, mock provider):
+- Tests: `433 passed, 2 skipped`.
+  - Skipped: the Docker build test (Docker not running) and the bind-to-`0.0.0.0` test. CI runs
+    both.
+- `ruff check`: all checks passed. `ruff format --check`: 55 files already formatted.
+- The tests cover:
+  - the three tools over Streamable HTTP, with no authentication;
+  - trace pagination;
+  - the daily limit, across threads and two stores;
+  - SQLite persistence across a restart;
+  - partial results kept on failed jobs;
+  - the container configuration (pinned digest, non-root user, `.dockerignore` allowlist, lock
+    file).
+- Docker was not built locally. The image build and run evidence comes from CI only.
+
+**Remaining known limitations:** see section 6 ("Accepted and documented") and section 7. In short:
+- one client can use up the global daily quota (S2);
+- sibling model calls are not cancelled when one fails (N1);
+- dict sections can exceed the trace byte limit (N2);
+- `/data` must be a persistent volume (N4);
+- there is no retention policy (N5);
+- the lock file has no hashes (N6);
+- SearXNG has not been tested against a real instance;
+- no real-model call has been made.
+
+**Public deployment has not occurred.**
