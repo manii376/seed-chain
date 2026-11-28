@@ -330,6 +330,18 @@ See [.env.example](.env.example) for the full annotated list. The main ones:
 
 ## Release notes
 
+**MP18.** Accounting and gate integrity; no measured quality claim.
+
+- Evaluation attempt totals count each unique attempt id once across the ledger and the call
+  records (no more over- or under-counting when one request appears in both).
+- A failure to write the evaluation attempt ledger stops the run (`infrastructure_error`, exit
+  code 4) instead of being reported as an arm failure; no request is sent without its record.
+- The ledger is created exclusively with a run header, and records what each reply reported
+  (usage, cost, model, provider) before parsing.
+- Primary mode refuses replace refs and grafts, and runs git with replace objects, fsmonitor,
+  the untracked cache and optional index writes disabled.
+- Scope is unchanged: the durable ledger covers evaluation runs only, not MCP jobs.
+
 **MP16.** Accounting, gate and formatting hardening; no measured quality claim.
 
 - `solve`'s `final_text` keeps fenced code blocks verbatim (also when the writer split one
