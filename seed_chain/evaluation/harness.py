@@ -21,6 +21,7 @@ import re
 import subprocess  # noqa: S404 - only `git rev-parse HEAD`
 import sys
 import time
+import uuid
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
@@ -57,8 +58,9 @@ PROTOCOL_VERSION = "three-arm-double-order-v2"
 DEVELOPMENT, PRIMARY = identity.DEVELOPMENT, identity.PRIMARY
 # Versions of every result-affecting calculation: recorded and checked on resume.
 VERSIONS = {
-    "pairwise_aggregation": "pairwise-all-items-v1",
-    "common_items_aggregation": "common-items-v1",
+    "pairwise_aggregation": "pairwise-all-items-v2",
+    "common_items_aggregation": "common-items-v2",
+    "completed_only_aggregation": "completed-only-v1",
     "completion_grade": "completion-grade-v1",
     "judge_labels": "neutral-answer-1-2-v1",
     "position_disagreement": "disagreement-explicit-denominator-v1",
@@ -68,7 +70,12 @@ VERSIONS = {
     "selector_reservation": equal_budget.CONTROLLER_VERSION,
     "identity_policy": identity.POLICY_VERSION,
     "request_attempt_accounting": "provider-request-attempts-v1",
+    "discarded_work_accounting": "discarded-work-v1",
+    "unknown_usage_report": "unknown-usage-v1",
+    "answer_layout": answer_format.LAYOUT_VERSION,
+    "preregistration_gate": prereg.GATE_VERSION,
 }
+JUDGE_AGENTS = {"unsupported_claim_judge", "pairwise_judge"}  # calls made by the judge model
 # Stage statuses of a clean team run; anything else in a completed run is degradation.
 CLEAN_STAGE_STATUSES = {"completed", "skipped"}
 CALL_SAVE_INTERVAL_S = 1.0  # min gap between per-call checkpoint writes (arm-level writes: always)
@@ -402,20 +409,112 @@ def resume_from(
         raise SystemExit(f"resume: checkpoint {path} is malformed; start a fresh run") from e
     if [r["id"] for r in rows] != [i["id"] for i in items][: len(rows)]:
         raise SystemExit("resume: completed items are not a prefix of this run's items")
-    # attempts already sent by work this run discards (failed partial arms, the arm that was
-    # running): not reused, but spent, so they stay in the accounting
-    running = (pm.get("progress") or {}).get("running_arm") or {}
-    dropped = [a for a in ((partial or {}).get("arms") or {}).values() if a.get("error")]
-    metadata["resume_carryover"] = {
-        "from": str(path),
-        "discarded_provider_request_attempts": (
-            sum(a.get("provider_request_attempts") or 0 for a in dropped)
-            + sum(c.get("request_attempts") or 0 for c in running.get("calls", []))
-        ),
-        "discarded_arms": [a["arm"] for a in dropped] + ([running["arm"]] if running else []),
-        "prior_carryover": pm.get("resume_carryover"),
-    }
+    metadata["resume_carryover"] = carryover(path, pm, partial)
     return rows, partial
+
+
+def calls_record(calls: list[dict[str, Any]]) -> dict[str, Any]:
+    """Usage of a list of settled call records. Unknown usage stays unknown (counted, never 0);
+    the reported cost is complete only when every call reported one."""
+    toks = [c.get("total_tokens") for c in calls]
+    costs = [c.get("cost_reported") for c in calls]
+    known = [x for x in costs if x is not None]
+    return {
+        "logical_calls": len(calls),
+        "provider_request_attempts": sum(c.get("request_attempts") or 0 for c in calls),
+        "total_tokens_known": sum(t for t in toks if t is not None),
+        "calls_without_usage": sum(t is None for t in toks),
+        "reported_cost_known_usd": round(sum(known), 10) if known else None,
+        "reported_cost_complete": bool(costs) and len(known) == len(costs),
+    }
+
+
+def _split(calls: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    return {"generation": [c for c in calls if c.get("agent") not in JUDGE_AGENTS],
+            "judge": [c for c in calls if c.get("agent") in JUDGE_AGENTS]}  # fmt: skip
+
+
+def work_entries(source: Any, progress: dict[str, Any]) -> list[dict[str, Any]]:
+    """Unfinished work in a checkpoint's progress, one entry per (item, arm or pair, kind):
+    finished arms of the unfinished item, its finished comparisons, and the calls of the arm
+    or judgment that was running. Each entry is keyed by the checkpoint that made the calls."""
+    out = []
+    cur = progress.get("current_item") or {}
+    for name, a in (cur.get("arms") or {}).items():  # an arm's own usage fields: generation
+        out.append({"source": source, "item": cur.get("id"), "arm": name, "kind": "generation",
+                    "state": "finished_arm", "reusable": not a.get("error"),
+                    "logical_calls": a.get("logical_calls", a.get("model_calls", 0)) or 0,
+                    "provider_request_attempts": a.get("provider_request_attempts") or 0,
+                    "total_tokens_known": a.get("total_tokens") or 0,
+                    "calls_without_usage": a.get("calls_without_usage") or 0,
+                    "reported_cost_known_usd": a.get("reported_cost_known_usd"),
+                    "reported_cost_complete": bool(a.get("reported_cost_complete"))})  # fmt: skip
+        if (a.get("judge_usage") or {}).get("call_log"):
+            out.append({"source": source, "item": cur.get("id"), "arm": name, "kind": "judge",
+                        "state": "finished_arm", "reusable": not a.get("error"),
+                        **calls_record(a["judge_usage"]["call_log"])})  # fmt: skip
+    for c in cur.get("comparisons") or []:
+        calls = [
+            x for j in c["judgments"] for x in (j.get("judge_usage") or {}).get("call_log", [])
+        ]
+        if calls:
+            out.append({"source": source, "item": cur.get("id"), "arm": "pairwise:" + ":".join(c["pair"]),
+                        "kind": "judge", "state": "finished_comparison", "reusable": False,
+                        **calls_record(calls)})  # fmt: skip
+    run = progress.get("running_arm") or {}
+    for kind, calls in _split(run.get("calls") or []).items():
+        if calls:
+            out.append({"source": source, "item": run.get("item"), "arm": run.get("arm"),
+                        "kind": kind, "state": "running", "reusable": False,
+                        **calls_record(calls)})  # fmt: skip
+    return out
+
+
+def _run_uid(pm: dict[str, Any]) -> str:
+    """The checkpoint's unique run id (older checkpoints: evaluation id plus start time)."""
+    return pm.get("run_uid") or f"{pm.get('evaluation_id')}@{pm.get('started_at')}"
+
+
+def carryover(path: Path, pm: dict[str, Any], partial: dict[str, Any] | None) -> dict[str, Any]:
+    """Work of the resumed checkpoint that this run discards (it is re-run), plus everything its
+    own predecessors discarded. Reused arms are not included: their calls are counted in this
+    run's rows. Entries are keyed (source checkpoint, item, arm, kind), so a chain of resumes
+    counts every discarded attempt exactly once."""
+    entries = [e for e in work_entries(_run_uid(pm), pm.get("progress") or {})
+               if not e.pop("reusable")]  # fmt: skip
+    prior = (pm.get("resume_carryover") or {}).get("discarded") or []
+    seen, unique = set(), []
+    for e in [*prior, *entries]:
+        key = (e["source"], e["item"], e["arm"], e["kind"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(e)
+    return {
+        "from": str(path),
+        "from_evaluation_id": pm.get("evaluation_id"),
+        "discarded": unique,
+        "totals": work_totals(unique),
+        # MP11 fields, kept: this resume's discarded generation attempts and arms only
+        "discarded_provider_request_attempts": sum(
+            e["provider_request_attempts"] for e in entries if e["kind"] == "generation"),
+        "discarded_arms": sorted({e["arm"] for e in entries}),
+        "note": "attempts of discarded or superseded work: spent, never free, counted once",
+    }  # fmt: skip
+
+
+def work_totals(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    out = {}
+    for kind in ("generation", "judge"):
+        es = [e for e in entries if e["kind"] == kind]
+        out[kind] = {
+            "entries": len(es),
+            "logical_calls": sum(e["logical_calls"] for e in es),
+            "provider_request_attempts": sum(e["provider_request_attempts"] for e in es),
+            "total_tokens_known": sum(e["total_tokens_known"] for e in es),
+            "calls_without_usage": sum(e["calls_without_usage"] for e in es),
+            "reported_cost": cost_total(es) if es else None,
+        }
+    return out
 
 
 RESUME_KEYS = ("seed", "prompts_file", "mock", "arms", "judge", "search", "git_commit", "protocol",
@@ -960,24 +1059,41 @@ def pairwise_report(
         s.update(items=len(use), wins={x: s["stable_wins"], y: s["stable_losses"]})
         return s
 
-    common = [
-        (i, r, m) for i, r, m in recs
-        if r is not None and r.get("comparisons")
-        and all(n in r["arms"] and judgeable(r["arms"][n]) is None for n in core)
-    ]  # fmt: skip
-    out: dict[str, Any] = {"preregistered_items": len(item_ids), "all_items": {},
-                           "common_items": {"items": len(common), "ids": [i for i, _, _ in common],
-                                            "arms_required": core, "pairs": {}}}  # fmt: skip
+    def ok(r: dict[str, Any] | None, arms: list[str]) -> bool:
+        return (r is not None and bool(r.get("comparisons"))
+                and all(n in r["arms"] and judgeable(r["arms"][n]) is None for n in arms))  # fmt: skip
+
+    z = len(item_ids)
+    common = [(i, r, m) for i, r, m in recs if ok(r, core)]
+
+    def scoped(st: dict[str, Any], scope: str, note: str) -> dict[str, Any]:
+        return {**st, "scope": scope, "denominator_items": st["items"], "preregistered_items": z,
+                "coverage": f"{st['items']} of {z} preregistered items", "scope_note": note}  # fmt: skip
+
+    out: dict[str, Any] = {
+        "all_items": {"scope": "all_items", "preregistered_items": z, "pairs": {},
+                      "note": "headline view: every preregistered item; items not judged are "
+                      "counted with reasons, never as ties or losses"},
+        "common_items": {"scope": "common_items", "preregistered_items": z, "items": len(common),
+                         "ids": [i for i, _, _ in common], "arms_required": core, "pairs": {},
+                         "note": "only items where every core arm (A, B, C) produced a valid, "
+                         "judgeable answer"},
+        "completed_only": {"scope": "completed_only", "preregistered_items": z, "pairs": {},
+                           "note": "CONDITIONAL quality comparison: per pair, only items where "
+                           "both arms of that pair produced judgeable answers; denominators "
+                           "differ by pair; never overall performance"},
+    }  # fmt: skip
     for x, y in pairs_for(names):
         key = f"{x}_vs_{y}"
-        out["all_items"][key] = stats(x, y, recs)
+        out["all_items"]["pairs"][key] = scoped(stats(x, y, recs), "all_items",
+                                                "every preregistered item")  # fmt: skip
+        both = [(i, r, m) for i, r, m in recs if ok(r, [x, y])]
+        out["completed_only"]["pairs"][key] = scoped(
+            stats(x, y, both), "completed_only",
+            f"conditional on both {x} and {y} producing judgeable answers")  # fmt: skip
         if x in core and y in core:
-            out["common_items"]["pairs"][key] = stats(x, y, common)
-    out["note"] = (
-        "all_items: every preregistered item (not judged items counted, with "
-        "reasons; never ties or losses). common_items: only items where every core "
-        "arm produced a valid, judgeable answer. Denominators differ by design."
-    )
+            out["common_items"]["pairs"][key] = scoped(
+                stats(x, y, common), "common_items", "items where every core arm is judgeable")  # fmt: skip
     return out
 
 
@@ -1136,6 +1252,8 @@ def summarise(
                                                  if x.get("deviation_pct") is not None]),
                 "unmatched_reasons": sorted({x.get("unmatched_reason") for x in b
                                              if not x.get("budget_matched")} - {None}),
+                "unmatched_by_reason": dict(Counter(x.get("unmatched_reason") or "arm not run"
+                                                    for x in b if not x.get("budget_matched"))),
             }  # fmt: skip
         s["pairwise"] = {}
         for other in arm_names:
@@ -1143,6 +1261,10 @@ def summarise(
             if not mine:
                 continue
             st = pair_stats(mine, name)
+            st.update(scope="finished_items_legacy", denominator_items=len(mine),
+                      preregistered_items=z, scope_note="LEGACY view kept for compatibility: "
+                      "items this run finished (not-run arms counted, unreached items not). Use "
+                      "pairwise_all_items for overall results")  # fmt: skip
             if EQUAL in (name, other):
                 st["budget_matched_only"] = pair_stats(
                     [c for c in mine if c.get("budget_matched")], name
@@ -1152,31 +1274,71 @@ def summarise(
     return arms
 
 
-def disclosure(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any]:
+def disclosure(
+    rows: list[dict[str, Any]],
+    arm_names: list[str],
+    resume: dict[str, Any] | None = None,
+    progress: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Totals over finished items, this run's unfinished work (`progress`) and the work earlier
+    checkpoints discarded (`resume`), each actual attempt counted exactly once."""
     arm_recs = [r["arms"][n] for r in rows for n in arm_names]
     judge_recs = (
         [a["judge_usage"] for r in rows for a in r["arms"].values() if a.get("judge_usage")]
         + [j["judge_usage"] for r in rows for c in r.get("comparisons", [])
            for j in c["judgments"] if j.get("judge_usage")]
     )  # fmt: skip
-    gen, jud = cost_total(arm_recs), cost_total(judge_recs)
+    live = [{**e, "reusable": None} for e in work_entries(None, progress or {})]
+    gone = (resume or {}).get("discarded") or []
+    extra = {k: [e for e in live + gone if e["kind"] == k] for k in ("generation", "judge")}
+    gen, jud = cost_total(arm_recs + extra["generation"]), cost_total(judge_recs + extra["judge"])
     judge_attempts = (
         [a["unsupported"].get("provider_request_attempts") or 0 for r in rows
          for a in r["arms"].values() if isinstance(a.get("unsupported"), dict)]
         + [j.get("provider_request_attempts") or 0 for r in rows
            for c in r.get("comparisons", []) for j in c["judgments"]]
     )  # fmt: skip
+    rows_gen = sum(a.get("provider_request_attempts") or 0 for a in arm_recs)
+    part = {k: {"in_progress": sum(e["provider_request_attempts"] for e in live if e["kind"] == k),
+                "discarded": sum(e["provider_request_attempts"] for e in gone if e["kind"] == k)}
+            for k in ("generation", "judge")}  # fmt: skip
+    tok_unknown = sum(a.get("calls_without_usage") or 0 for a in arm_recs) + sum(
+        e["calls_without_usage"] for e in extra["generation"]
+    )
     out: dict[str, Any] = {
         "note": "The team and the token-budget-matched baseline make many more model calls than "
         "the single-call baseline; ratios below are generation calls only (judge calls excluded).",
         "request_attempts": {
-            "generation": sum(a.get("provider_request_attempts") or 0 for a in arm_recs),
-            "judge": sum(judge_attempts),
-            "note": "outbound model HTTP attempts (retries and JSON re-asks included). Each "
-            "generation job and each judgment has its own cap; judge tokens never count toward "
-            "arm C's budget. Search requests are not model requests and are not counted here. "
-            "These caps are not a spending limit: provider-side credit limits are still required.",
+            "generation": rows_gen
+            + part["generation"]["in_progress"]
+            + part["generation"]["discarded"],
+            "judge": sum(judge_attempts)
+            + part["judge"]["in_progress"]
+            + part["judge"]["discarded"],
+            "generation_finished_items": rows_gen,
+            "generation_in_progress": part["generation"]["in_progress"],
+            "generation_discarded": part["generation"]["discarded"],
+            "judge_finished_items": sum(judge_attempts),
+            "judge_in_progress": part["judge"]["in_progress"],
+            "judge_discarded": part["judge"]["discarded"],
+            "generation_logical_calls": sum(
+                a.get("logical_calls", a.get("model_calls", 0)) or 0 for a in arm_recs
+            )
+            + sum(e["logical_calls"] for e in extra["generation"]),
+            "note": "outbound model HTTP attempts (retries and JSON re-asks included), counted "
+            "once each: finished items, this run's unfinished work, and work discarded by "
+            "earlier resumed checkpoints. Each generation job and each judgment has its own cap; "
+            "judge tokens never count toward arm C's budget. Search requests are not model "
+            "requests and are not counted here. These caps are not a spending limit: "
+            "provider-side credit limits are still required.",
         },
+        "generation_tokens": {
+            "known_total": sum(a.get("total_tokens") or 0 for a in arm_recs)
+            + sum(e["total_tokens_known"] for e in extra["generation"]),
+            "calls_without_usage": tok_unknown,
+            "complete": tok_unknown == 0,
+            "note": "known_total is a lower bound unless complete",
+        },  # fmt: skip
         "reported_cost": {
             "arms": gen,
             "judge": jud,
@@ -1223,6 +1385,51 @@ def disclosure(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, An
     return out
 
 
+def unknown_usage_report(
+    rows: list[dict[str, Any]],
+    names: list[str],
+    item_ids: list[str],
+    partial: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """How often unknown usage occurred and what it did to arm C, kept apart from every other
+    budget mismatch reason. Unknown usage is never treated as zero; whether failed requests
+    are billed needs live-provider validation."""
+    recs = item_records(rows, item_ids, partial)
+    arms_out = {}
+    for n in names:
+        runs = [r["arms"][n] for _, r, _ in recs if r and n in r["arms"]]
+        hit = [[c for c in a.get("call_log") or [] if c.get("total_tokens") is None] for a in runs]
+        calls = [c for h in hit for c in h]
+        arms_out[n] = {
+            "items_with_unknown_usage": sum(bool(h) for h in hit),
+            "calls_with_unknown_usage": len(calls),
+            "request_attempts_in_those_calls": sum(c.get("request_attempts") or 0 for c in calls),
+            "retries_in_those_calls": sum(
+                max(0, (c.get("request_attempts") or 1) - 1) for c in calls
+            ),
+        }
+    c_runs = [r["arms"][EQUAL] for _, r, _ in recs if r and EQUAL in r["arms"]]
+    b = [a.get("budget") or {} for a in c_runs]
+    out: dict[str, Any] = {"arms": arms_out, "note": "unknown usage is never counted as zero; "
+                           "billing of failed requests is not established (needs live "
+                           "validation)"}  # fmt: skip
+    if EQUAL in names:
+        out["token_budget_matched_baseline"] = {
+            "stopped_because_usage_unknown": sum(x.get("stop_reason") == "usage_unknown" for x in b),
+            "unmatched_because_usage_unknown": sum(
+                not x.get("budget_matched") and str(x.get("unmatched_reason") or "").startswith(
+                    "usage unknown") for x in b),
+            "not_run_because_team_usage_unknown": sum(
+                "token usage is unknown" in str(a.get("error") or "") for a in c_runs),
+            "unmatched_for_other_reasons": dict(Counter(
+                x.get("unmatched_reason") or "arm failed" for x, a in zip(b, c_runs, strict=True)
+                if not x.get("budget_matched")
+                and not str(x.get("unmatched_reason") or "").startswith("usage unknown")
+                and "token usage is unknown" not in str(a.get("error") or ""))),
+        }  # fmt: skip
+    return out
+
+
 def identity_report(
     rows: list[dict[str, Any]],
     names: list[str],
@@ -1250,7 +1457,20 @@ def identity_report(
         "provider_pinning_verified": mode == PRIMARY and verified,
         "note": "true only for a primary run where every application-model reply reported the "
         "pinned provider and the experiment's model snapshot; a development run never claims "
-        "it. Quantization is requested but not reported by the provider (unverified).",
+        "it. It says nothing about quantization (see `quantization`).",
+        "quantization": {
+            "requested": sorted(
+                {q for _, _, x in st for q in x.get("requested_quantization") or []}
+            ),
+            "returned": None,
+            "status_counts": dict(
+                sum((Counter(x.get("quantization") or {}) for _, _, x in st), Counter())
+            ),
+            "verified": False,
+            "note": "requested only: provider replies do not report the quantization served, so "
+            "returned is null and every answered call's status is unknown; serving by the "
+            "pinned provider does not show the requested quantization was used",
+        },  # fmt: skip
         "arm_runs": len(st),
         "arm_runs_by_status": dict(Counter(x["status"] for _, _, x in st)),
         "not_verified": [
@@ -1263,10 +1483,9 @@ def identity_report(
         "judge": {
             "tracked_separately": True,
             "model_snapshots": dict(judge_snapshots),
-            "calls_by_model_verification": dict(
+            "calls_by_model_verification_status": dict(
                 Counter(
-                    (c.get("identity") or {}).get("model_verification", "not recorded")
-                    for c in judge_calls
+                    (c.get("identity") or {}).get(identity.M, "not recorded") for c in judge_calls
                 )
             ),  # fmt: skip
         },
@@ -1469,6 +1688,7 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
     metadata.update(
         timestamp=ts,
         evaluation_id=path.stem,
+        run_uid=uuid.uuid4().hex,  # unique per run: keys discarded work (timestamps can collide)
         status=RUNNING,
         started_at=now_iso(),
         finished_at=None,
@@ -1491,11 +1711,15 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         prog.update(updated_at=now_iso(), completed_items=len(rows))
         part = prog.get("current_item")
         report["accounting"] = accounting(rows, names, item_ids, part)
-        report["pairwise"] = pairwise_report(rows, names, item_ids, part)
+        pw = pairwise_report(rows, names, item_ids, part)
+        report["pairwise_all_items"] = pw["all_items"]
+        report["pairwise_common_items"] = pw["common_items"]
+        report["pairwise_completed_only"] = pw["completed_only"]
+        report["unknown_usage"] = unknown_usage_report(rows, names, item_ids, part)
         report["identity"] = identity_report(rows, names, item_ids, part, mode,
                                              guard.snapshots, judge_guard.snapshots)  # fmt: skip
         report["summary"] = summarise(rows, names, len(item_ids))
-        report["disclosure"] = disclosure(rows, names)
+        report["disclosure"] = disclosure(rows, names, metadata.get("resume_carryover"), prog)
         try:
             write_atomic(path, report)
         except OSError as e:
@@ -1546,7 +1770,8 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
                 metadata["progress"]["running_arm"] = None
                 save(f"{item['id']}:{a.name}")
                 _stop_if_unverified(mode, item["id"], res[a.name])
-            comps = []
+            comps: list[dict[str, Any]] = []
+            metadata["progress"]["current_item"]["comparisons"] = comps  # judge work in progress
             for x, y in pairs_for(names):
                 hook = track(item["id"], f"pairwise:{x}:{y}")
                 comps.append(await compare(judge, item, res, x, y, rng, on_call=hook))
@@ -1592,24 +1817,36 @@ def print_table(report: dict[str, Any], path: Path) -> None:
         ("unsup", "mean_unsupported_rate"),
         ("kp_cov*", "mean_key_point_coverage_heuristic"),
         ("uncert*", "uncertainty_handled_heuristic"),
-        ("vsA W/L/T/split", None),
+        ("vsA all-items W/L/T/ps/nj", None),
     ]
+    md = report["metadata"]
+    allp = report["pairwise_all_items"]
+    print(f"run mode: {md.get('run_mode')}; preregistered: {md.get('preregistered')}; "
+          f"provider_pinning_verified: {report['identity']['provider_pinning_verified']}; "
+          "quantization: requested only, not verified")  # fmt: skip
+    print(f"PAIRWISE, ALL {allp['preregistered_items']} PREREGISTERED ITEMS (headline):")
+    for key, p in allp["pairs"].items():
+        x, y = key.split("_vs_")
+        d = p["position_disagreement"]
+        print(f"  {key}: {p['wins'][x]} {x} / {p['wins'][y]} {y} stable wins, {p['stable_ties']} "
+              f"ties, {p['position_sensitive']} position-sensitive, {p['unjudged']} unjudged, "
+              f"{p['not_run']} not run, of {p['denominator_items']} items; position "
+              f"disagreement {d['numerator']}/{d['denominator']} judged pairs"
+              + ("; unjudged and not-run pairs are not ties or losses" if p["not_judged"] else ""))  # fmt: skip
     lines = ["  ".join(f"{c:>18}" if i == 0 else f"{c:>8}" for i, (c, _) in enumerate(cols))]
     for name, s in report["summary"].items():
-        pw = s.get("pairwise", {}).get(BASELINE)
-        wlt = (f"{pw['stable_wins']}/{pw['stable_losses']}/{pw['stable_ties']}/"
-               f"{pw['position_sensitive']}" if pw else "-")  # fmt: skip
+        pw = allp["pairs"].get(f"{BASELINE}_vs_{name}")
+        wlt = (f"{pw['stable_losses']}/{pw['stable_wins']}/{pw['stable_ties']}/"
+               f"{pw['position_sensitive']}/{pw['not_judged']} of {pw['denominator_items']}"
+               if pw else "-")  # fmt: skip
         vals = [name] + [f(s[k]) for _, k in cols[1:-1]] + [wlt]
         lines.append("  ".join(f"{v:>18}" if i == 0 else f"{v:>8}" for i, v in enumerate(vals)))
     print("\n".join(lines))
     print(
         "* heuristic.  Quality columns cover completed answers only (see coverage below). "
-        "vsA = stable wins/losses/ties and position-sensitive pairs against the baseline over "
-        "items both arms completed, each pair judged in both orders."
+        "vsA all-items = this arm's stable wins/losses/ties, position-sensitive and not-judged "
+        "pairs against the baseline over ALL preregistered items, each judged in both orders."
     )
-    md = report["metadata"]
-    print(f"run mode: {md.get('run_mode')}; preregistered: {md.get('preregistered')}; "
-          f"provider_pinning_verified: {report['identity']['provider_pinning_verified']}")  # fmt: skip
     acc = report["accounting"]
     for a in acc["arms"].values():
         o, z = a["outcomes"], a["preregistered_items"]
@@ -1619,16 +1856,12 @@ def print_table(report: dict[str, Any], path: Path) -> None:
               "preregistered")  # fmt: skip
     for name, s in report["summary"].items():
         print(f"{name}: {s['quality_coverage']['unsupported_claim_rate']}")
-    for key, p in report["pairwise"]["all_items"].items():
+    ci = report["pairwise_common_items"]
+    print(f"common items (every core arm judgeable): {ci['items']} of {ci['preregistered_items']}")
+    for key, p in report["pairwise_completed_only"]["pairs"].items():
         x, y = key.split("_vs_")
-        d = p["position_disagreement"]
-        print(f"pairwise {key} (all {p['items']} items): {p['wins'][x]} {x} / {p['wins'][y]} {y} "
-              f"stable wins, {p['stable_ties']} ties, {p['position_sensitive']} position-sensitive,"
-              f" {p['unjudged']} unjudged, {p['not_run']} not run; position disagreement "
-              f"{d['numerator']}/{d['denominator']} judged pairs")  # fmt: skip
-    ci = report["pairwise"]["common_items"]
-    print(f"common items (every core arm judgeable): {ci['items']} of "
-          f"{report['pairwise']['preregistered_items']}")  # fmt: skip
+        print(f"completed-only (conditional) {key}: {p['wins'][x]}/{p['wins'][y]}/"
+              f"{p['stable_ties']}/{p['position_sensitive']} over {p['coverage']}")  # fmt: skip
     for name, s in report["summary"].items():
         j = s["unsupported_judge"]
         if j["failed"] or j["partial"] or j["not_run"]:
@@ -1636,19 +1869,18 @@ def print_table(report: dict[str, Any], path: Path) -> None:
                 f"unsupported judge {name}: {j['completed']} completed, {j['partial']} partial, "
                 f"{j['failed']} failed, {j['not_run']} not run (failures excluded, not counted as 0)"
             )
-        for other, pw in s.get("pairwise", {}).items():
-            if pw["unjudged"] or pw["not_run"]:
-                print(
-                    f"pairwise {name} vs {other}: {pw['unjudged']} unjudged (judge failed), "
-                    f"{pw['not_run']} not run (arm failed or team fallback); not ties or losses"
-                )
         if s.get("fallback_rate"):
             print(f"team {name}: fallback rate {s['fallback_rate']} (never judged as team answers)")
         if name == EQUAL and s.get("budget", {}).get("unmatched"):
             print(
-                f"{equal_budget.LABEL}: {s['budget']['unmatched']} item(s) unmatched (outside "
-                f"the {equal_budget.TOLERANCE:.0%} token tolerance or with unknown usage)"
+                f"{equal_budget.LABEL}: {s['budget']['unmatched']} item(s) unmatched, by reason: "
+                f"{s['budget']['unmatched_by_reason']}"
             )
+    uu = report["unknown_usage"].get("token_budget_matched_baseline")
+    if uu and (uu["stopped_because_usage_unknown"] or uu["not_run_because_team_usage_unknown"]):
+        print(f"unknown usage: arm C stopped {uu['stopped_because_usage_unknown']}, unmatched "
+              f"{uu['unmatched_because_usage_unknown']}, not run (team usage unknown) "
+              f"{uu['not_run_because_team_usage_unknown']}")  # fmt: skip
     for name, d in report["disclosure"].items():
         if isinstance(d, dict) and "call_ratio_vs_baseline" in d:
             print(

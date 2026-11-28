@@ -21,7 +21,8 @@ from typing import Any
 FORMAT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "shared" / "answer_format.md"
 INSTRUCTION = FORMAT_PATH.read_text(encoding="utf-8").strip()
 VERSION = "answer-format-v2-" + hashlib.sha256(INSTRUCTION.encode("utf-8")).hexdigest()[:12]
-JOIN_VERSION = "join-blocks-v1"
+JOIN_VERSION = "join-blocks-v2"
+LAYOUT_VERSION = "layout-v2"  # bullet-only marker stripping; nesting kept
 ANSWER_HEAD = "Answer:"
 CAVEATS_HEAD = "Assumptions and caveats:"
 NONE_STATED = "None stated."
@@ -35,22 +36,32 @@ _HEADING = re.compile(r"^#{1,6}\s")
 _BLOCK = re.compile(r"^(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|\||>)")  # heading, list item, table, quote
 _TABLE_RULE = re.compile(r"^\|?\s*:?-{3,}")
 _NUMBERED = re.compile(r"^\d+[.)]\s+")
+# a single list marker followed by whitespace; never the "**" of bold text
+_BULLET = re.compile(r"^[-*+]\s+")
+# a line that is only bold (or underscore-bold) text, optionally ending in a colon: a label
+_BOLD_LINE = re.compile(r"^(\*\*|__)(?=\S).*?\S\1:?$")
 
 
 def join_blocks(parts: list[str]) -> str:
     """Join writer entries deterministically without losing structure. An entry that starts
     with a Markdown block marker (heading, list item, table row, quote) or spans several lines
-    is a block: consecutive blocks are joined by a newline, headings get a blank line on both
-    sides, prose next to a block starts a new paragraph, and consecutive prose sentences share
-    a paragraph. An entry that starts with a newline starts a new paragraph. No text changes."""
+    is a block: consecutive blocks are joined by a newline, headings and bold-only label lines
+    (`**Steps**`) get a blank line on both sides, prose next to a block starts a new paragraph,
+    and consecutive prose sentences share a paragraph. An entry that starts with a newline
+    starts a new paragraph. Leading indentation of a block (a nested list item) is kept. No text
+    changes."""
     out, prev = "", None
     for raw in parts:
         t = raw.strip()
         if not t:
             continue
-        kind = (
-            "heading" if _HEADING.match(t) else "block" if _BLOCK.match(t) or "\n" in t else "prose"
-        )
+        if _HEADING.match(t) or _BOLD_LINE.match(t):
+            kind = "heading"
+        elif _BLOCK.match(t) or "\n" in t:
+            kind = "block"
+            t = raw.strip("\r\n").rstrip()  # keep a nested item's indentation
+        else:
+            kind = "prose"
         if prev is None:
             sep = ""
         elif "heading" in (kind, prev) or raw.lstrip(" \t").startswith("\n"):
@@ -64,11 +75,15 @@ def join_blocks(parts: list[str]) -> str:
     return out
 
 
+def _item(c: str) -> str:
+    """One caveat line: its own list marker removed (never bold `**`), nesting kept."""
+    indent = c[: len(c) - len(c.lstrip())] if _BULLET.match(c.lstrip()) else ""
+    return f"{indent}- {_BULLET.sub('', c.strip())}"
+
+
 def layout(answer: str, caveats: list[str]) -> str:
-    items = [c.strip() for c in caveats if c.strip()] or [NONE_STATED]
-    return f"{ANSWER_HEAD}\n{answer.strip()}\n\n{CAVEATS_HEAD}\n" + "\n".join(
-        f"- {c.lstrip('-* ').strip()}" for c in items
-    )
+    items = [c.rstrip() for c in caveats if c.strip()] or [NONE_STATED]
+    return f"{ANSWER_HEAD}\n{answer.strip()}\n\n{CAVEATS_HEAD}\n" + "\n".join(map(_item, items))
 
 
 def strip_tags(text: str) -> str:
@@ -107,7 +122,7 @@ def normalise(text: str) -> tuple[str, bool]:
             continue
         target.append(line)
     body = "\n".join(answer).strip()
-    items = [c for c in (x.strip() for x in caveats) if c and c.lstrip("-* ").rstrip(".").lower()
+    items = [c for c in caveats if c.strip() and _BULLET.sub("", c.strip()).rstrip(".").lower()
              not in ("none", "none stated")]  # fmt: skip
     return layout(body, items), seen_answer and seen_caveats
 
@@ -115,10 +130,11 @@ def normalise(text: str) -> tuple[str, bool]:
 def sentences(judge_text: str) -> list[str]:
     """Sentences of a shared-layout answer for the unsupported-claim judge. Layout headings,
     Markdown headings and table rule rows carry no claim and are left out; list markers and
-    numbering are dropped, so "1. Do X." is one sentence, not "1." and "Do X."."""
+    numbering are dropped, so "1. Do X." is one sentence, not "1." and "Do X.". Bold and other
+    inline formatting are kept exactly."""
     out = []
     for line in judge_text.splitlines():
-        line = _NUMBERED.sub("", line.strip().lstrip("-*+ ").strip())
+        line = _NUMBERED.sub("", _BULLET.sub("", line.strip()))
         if (not line or line in (ANSWER_HEAD, CAVEATS_HEAD, NONE_STATED)
                 or _HEADING.match(line) or _TABLE_RULE.match(line)):  # fmt: skip
             continue

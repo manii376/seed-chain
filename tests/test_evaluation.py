@@ -33,7 +33,10 @@ def test_output_structure_and_no_secrets(tmp_path, monkeypatch, capsys):
         "summary",
         "disclosure",
         "accounting",
-        "pairwise",
+        "pairwise_all_items",
+        "pairwise_common_items",
+        "pairwise_completed_only",
+        "unknown_usage",
         "identity",
     }
     md = rep["metadata"]

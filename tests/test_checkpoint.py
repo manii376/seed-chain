@@ -91,7 +91,10 @@ def test_final_result_is_compatible(env, capsys):
         "summary",
         "disclosure",
         "accounting",
-        "pairwise",
+        "pairwise_all_items",
+        "pairwise_common_items",
+        "pairwise_completed_only",
+        "unknown_usage",
         "identity",
     }
     md = rep["metadata"]

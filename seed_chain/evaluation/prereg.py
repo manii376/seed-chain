@@ -66,7 +66,13 @@ REQUIRED_FILES = ("benchmark", "scoring_rubric", "evaluation_protocol")
 OPTIONAL_FILES = ("reference_answers",)
 RUN_SETTING_KEYS = ("arms", "judge", "search", "seed", "protocol", "versions", "identity_policy",
                     "equal_budget", "prompt_versions", "workload")  # fmt: skip
-CODE_PATHS = ("seed_chain", "prompts")  # must be committed: the run commit describes the code
+# The protocol is always this file: a manifest cannot point the check at another one.
+CANONICAL_PROTOCOL = "docs/EVALUATION_PROTOCOL.md"
+# Result-affecting paths: no tracked change, staged change or untracked file may exist under them,
+# so the run commit describes exactly the code, prompts and dependencies that ran. Paths outside
+# them (e.g. a user's .claude/settings.json or .codex/) are not inspected and never touched.
+RESULT_AFFECTING_PATHS = ("seed_chain", "prompts", "pyproject.toml", "requirements.lock")
+GATE_VERSION = "prereg-gate-v2"
 
 
 class PreregistrationError(SystemExit):
@@ -114,10 +120,36 @@ def _rel(root: Path, p: Path) -> str:
 
 
 def _committed_clean(root: Path, rel: str) -> None:
-    if not _ok(root, "ls-files", "--error-unmatch", "--", rel):
-        raise _fail(f"{rel} is not committed to Git")
-    if _out(root, "status", "--porcelain", "--", rel):
+    """`rel` is a regular file tracked at exactly this path (not a symlink, not a case or path
+    variant of another entry) with no staged or unstaged change."""
+    entry = _out(root, "ls-files", "--stage", "--", rel)
+    mode = entry.partition(" ")[0]  # "<mode> <blob> <stage>\t<path>"
+    path = entry.split("\t", 1)[-1] if entry else ""
+    if not entry or "\n" in entry or path != rel:
+        raise _fail(f"{rel} is not committed to Git at exactly this path")
+    if mode == "120000" or (root / rel).is_symlink():
+        raise _fail(f"{rel} is a symbolic link; materials must be regular committed files")
+    if _out(root, "status", "--porcelain", "--untracked-files=all", "--", rel):
         raise _fail(f"{rel} has uncommitted changes")
+
+
+def dirty_paths(root: Path, paths: tuple[str, ...] = RESULT_AFFECTING_PATHS) -> list[str]:
+    """Every modified, staged, deleted or untracked file under `paths`, one by one (`-z`, so
+    unusual names and Windows paths are read exactly). Git-ignored files (e.g. __pycache__)
+    are not reported. Read-only: nothing is staged, cleaned or deleted."""
+    r = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", *paths)
+    if r.returncode != 0:
+        raise _fail("git status failed")
+    out, parts = [], r.stdout.decode("utf-8", "replace").split("\0")
+    i = 0
+    while i < len(parts):
+        e = parts[i]
+        if len(e) > 3:
+            out.append(f"{e[:2].strip() or '?'} {e[3:]}")
+            if e[0] in "RC":  # a rename/copy carries its source path as the next entry
+                i += 1
+        i += 1
+    return out
 
 
 def _blob_sha(root: Path, commit: str, rel: str) -> str | None:
@@ -180,14 +212,19 @@ def verify(
         raise _fail("materials_commit must be a strict ancestor of the commit adding the manifest")
     if not _ok(root, "merge-base", "--is-ancestor", manifest_commit, head):
         raise _fail("the manifest commit is not an ancestor of the run commit")
-    for p in CODE_PATHS:
-        if _out(root, "status", "--porcelain", "--untracked-files=no", "--", p):
-            raise _fail(
-                f"uncommitted changes under {p}/: the run commit would not describe the code"
-            )
+    if dirty := dirty_paths(root):
+        raise _fail(
+            "uncommitted or untracked result-affecting files (the run commit would not describe "
+            f"what runs): {', '.join(dirty[:10])}" + (" ..." if len(dirty) > 10 else "")
+        )
+    if m["files"]["evaluation_protocol"]["path"] != CANONICAL_PROTOCOL:
+        raise _fail(f"files.evaluation_protocol must be exactly {CANONICAL_PROTOCOL!r}, not "
+                    f"{m['files']['evaluation_protocol']['path']!r}")  # fmt: skip
     files = {}
     for k in (*REQUIRED_FILES, *[f for f in OPTIONAL_FILES if f in m["files"]]):
         f = m["files"][k]
+        if Path(root / f["path"]).is_symlink():
+            raise _fail(f"files.{k}: {f['path']} is a symbolic link")
         rel = _rel(root, Path(f["path"]))
         if not (root / rel).is_file():
             raise _fail(f"files.{k}: {rel} does not exist")
@@ -221,6 +258,14 @@ def verify(
         "benchmark_version": m["benchmark_version"],
         "preregistered_at_utc": m["preregistered_at_utc"],
         "files": files,
+        "protocol": {
+            "path": CANONICAL_PROTOCOL,
+            "preregistered_sha256": m["files"]["evaluation_protocol"]["sha256"],
+            "current_sha256": _blob_sha(root, "HEAD", CANONICAL_PROTOCOL),
+            "status": "verified",  # every check above passed; otherwise the run was refused
+        },
+        "gate_version": GATE_VERSION,
+        "result_affecting_paths": list(RESULT_AFFECTING_PATHS),
         "relationship": "materials_commit (materials frozen) is a strict ancestor of "
         "manifest_commit (last change to the manifest), which is an ancestor of run_commit",
     }

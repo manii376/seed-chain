@@ -103,13 +103,18 @@ def rec(model="qwen/qwen3-14b-04-28", served="DeepInfra", tokens=15):
     (rec(served="Together"), "mismatch", "verified"),
     (rec(model="qwen/qwen3-8b"), "verified", "mismatch"),
     (rec(model=None), "verified", "unknown"),
-    ({"response_model": None, "response_provider": None, "total_tokens": None}, "unknown", "unknown"),
+    ({"response_model": None, "response_provider": None, "total_tokens": None},
+     "not_applicable", "not_applicable"),  # no response: nothing can be checked
 ])  # fmt: skip
 def test_call_identity_states(r, prov_v, model_v):
     i = identity.call_identity(PINNED, r)
-    assert (i["provider_verification"], i["model_verification"]) == (prov_v, model_v)
-    assert i["quantization_verification"] == "unknown"  # never reported by OpenRouter
-    assert i["requested_provider"] == ["deepinfra/fp8"] and i["requested_quantizations"] == ["fp8"]
+    assert (i["provider_verification_status"], i["model_verification_status"]) == (prov_v, model_v)
+    answered = model_v != "not_applicable"
+    # requested fp8 is never evidence: returned is null, status unknown (or n/a without a reply)
+    assert i["requested_quantization"] == ["fp8"] and i["returned_quantization"] is None
+    assert i["quantization_verification_status"] == ("unknown" if answered else "not_applicable")
+    assert i["requested_provider"] == ["deepinfra/fp8"]
+    assert i["returned_provider"] == r["response_provider"]
     assert i["requested_model"] == "qwen/qwen3-14b" and i["returned_model"] == r["response_model"]
     if "verified" not in (prov_v, model_v) or prov_v != model_v:
         assert i["reasons"]
@@ -117,11 +122,20 @@ def test_call_identity_states(r, prov_v, model_v):
 
 def test_identity_without_pinning_or_outside_openrouter_is_unverified_not_verified():
     local = ModelConfig(base_url="http://localhost:11434/v1", model="qwen3")
+    i = identity.call_identity(local, rec(model="qwen3"))
+    assert i["provider_verification_status"] == "not_applicable"  # nothing pinned: never verified
     assert (
-        identity.call_identity(local, rec(model="qwen3"))["provider_verification"] == "unverified"
+        i["requested_quantization"] is None
+        and i["quantization_verification_status"] == "not_applicable"
+    )
+    assert (
+        identity.arm_identity([{**rec(model="qwen3"), "outcome": "ok", "identity": i}])["status"]
+        == "unverified"
     )
     unpinned = PINNED.model_copy(update={"provider_order": []})
-    assert identity.call_identity(unpinned, rec())["provider_verification"] == "unverified"
+    assert (
+        identity.call_identity(unpinned, rec())["provider_verification_status"] == "not_applicable"
+    )
 
 
 def test_fallback_routing_is_reported_from_the_reply():
@@ -135,7 +149,7 @@ def test_development_policy_records_but_never_stops(monkeypatch):
     g = identity.IdentityGuard("development")
     r, _ = http_runner(monkeypatch, [(200, or_body(provider=None))] * 2, guard=g)
     assert text(r) == "ok" and text(r) == "ok"
-    assert all(c["identity"]["provider_verification"] == "unknown" for c in r.usage.call_log)
+    assert all(c["identity"]["provider_verification_status"] == "unknown" for c in r.usage.call_log)
     assert identity.arm_identity(r.usage.call_log)["status"] == "unknown"
 
 
@@ -265,7 +279,7 @@ def test_snapshot_drift_across_calls_and_arms_is_a_mismatch_and_stops_primary(mo
     with pytest.raises(IdentityUnverified, match="snapshot drift"):
         text(b)  # arm B, same guard: a different exact snapshot
     i = b.usage.call_log[0]["identity"]
-    assert i["snapshot_drift"] and i["model_verification"] == "mismatch"
+    assert i["snapshot_drift"] and i["model_verification_status"] == "mismatch"
     assert identity.arm_identity(b.usage.call_log)["snapshot_drift"] is True
     assert g.snapshots == {"qwen/qwen3-14b": "qwen/qwen3-14b-04-28"}
 
@@ -289,7 +303,7 @@ def test_drift_is_recorded_in_development_and_the_judge_is_tracked_apart(monkeyp
 
 def test_resumed_runs_keep_the_first_snapshot():
     g = identity.IdentityGuard("primary")
-    g.seed([{"identity": {"model_verification": "verified", "snapshot_drift": False,
+    g.seed([{"identity": {"model_verification_status": "verified", "snapshot_drift": False,
                           "requested_model": "m", "returned_model": "m-04-28"}}])  # fmt: skip
     r = {"response_model": "m-05-30", "response_provider": None, "total_tokens": 1}
     cfg = ModelConfig(base_url="http://x/v1", model="m")
@@ -309,7 +323,8 @@ def test_ollama_latest_tag_is_equivalent_only_for_ollama(monkeypatch):
     assert text(r) == "ok"
     i = r.usage.call_log[0]["identity"]
     assert (i["requested_model"], i["returned_model"]) == ("qwen3", "qwen3:latest")
-    assert i["model_verification"] == "verified" and i["provider_verification"] == "unverified"
+    assert i["model_verification_status"] == "verified"
+    assert i["provider_verification_status"] == "not_applicable"
 
 
 # ---------------------------------------------------------------- N8: request attempts
@@ -633,14 +648,14 @@ def test_all_item_and_common_item_reporting(env, monkeypatch):
     assert team["outcomes"]["completed"] == 1 and team["outcomes"]["failed"] == 1
     assert team["completion_rate"] == {"value": 0.5, "numerator": 1, "denominator": 2}
     assert team["failure_rate"]["denominator"] == 2 and team["items_attempted"] == 2
-    allp = rep["pairwise"]["all_items"]
+    allp = rep["pairwise_all_items"]["pairs"]
     ab = allp["baseline_vs_team"]
     assert ab["items"] == 2 and ab["judged"] == 1 and ab["not_judged"] == 1 and ab["not_run"] == 1
     assert ab["stable_ties"] + ab["position_sensitive"] + sum(ab["wins"].values()) == 1
     assert list(ab["not_judged_reasons"].values()) == [1]
     assert "arm failed" in next(iter(ab["not_judged_reasons"]))
     assert allp["baseline_vs_equal_budget"]["items"] == 2  # same denominator for every pair
-    common = rep["pairwise"]["common_items"]
+    common = rep["pairwise_common_items"]
     assert common["items"] == 1 and common["ids"] == [rep["rows"][0]["id"]]
     assert all(p["items"] == 1 for p in common["pairs"].values())
     q = rep["summary"]["team"]["quality_coverage"]
@@ -663,7 +678,9 @@ def test_items_not_reached_are_not_run_and_the_running_item_is_interrupted():
         "numerator": 1,
         "denominator": 3,
     }
-    pr = harness.pairwise_report([done], names, ids, partial)["all_items"]["baseline_vs_team"]
+    pr = harness.pairwise_report([done], names, ids, partial)["all_items"]["pairs"][
+        "baseline_vs_team"
+    ]
     assert pr["items"] == 3 and pr["stable_ties"] == 1 and pr["not_run"] == 2
     assert pr["not_judged_reasons"] == {"item interrupted": 1, "item not_run": 1}
     assert pr["position_disagreement"]["denominator"] == 1  # unavailable pairs never ties
@@ -877,21 +894,22 @@ def repo(tmp_path):
     (r / "seed_chain" / "x.py").write_text("x = 1\n")
     (r / "bench" / "items.jsonl").write_text("placeholder-not-a-benchmark\n")
     (r / "bench" / "rubric.md").write_text("placeholder rubric\n")
-    (r / "bench" / "protocol.md").write_text("placeholder protocol\n")
+    (r / "docs").mkdir()
+    (r / "docs" / "EVALUATION_PROTOCOL.md").write_text("placeholder protocol\n")
     git(r, "init", "-q")
     git(r, "config", "core.autocrlf", "false")
     git(r, "add", ".")
     git(r, "commit", "-qm", "materials")
     materials = head(r)
-    sha = {k: prereg._blob_sha(r, "HEAD", f"bench/{n}")
-           for k, n in (("benchmark", "items.jsonl"), ("scoring_rubric", "rubric.md"),
-                        ("evaluation_protocol", "protocol.md"))}  # fmt: skip
+    sha = {k: prereg._blob_sha(r, "HEAD", n)
+           for k, n in (("benchmark", "bench/items.jsonl"), ("scoring_rubric", "bench/rubric.md"),
+                        ("evaluation_protocol", "docs/EVALUATION_PROTOCOL.md"))}  # fmt: skip
     m = {
         "schema_version": "preregistration-v1", "benchmark_version": "v1",
         "preregistered_at_utc": "2026-11-28T00:00:00Z", "materials_commit": materials,
         "files": {"benchmark": {"path": "bench/items.jsonl", "sha256": sha["benchmark"]},
                   "scoring_rubric": {"path": "bench/rubric.md", "sha256": sha["scoring_rubric"]},
-                  "evaluation_protocol": {"path": "bench/protocol.md",
+                  "evaluation_protocol": {"path": "docs/EVALUATION_PROTOCOL.md",
                                           "sha256": sha["evaluation_protocol"]}},
         "arm_definitions": {"baseline": "A", "team": "B", "equal_budget": "C"},
         "primary_metrics": ["pairwise stable wins over all items"],
@@ -937,7 +955,7 @@ def test_preregistration_uncommitted_changes_are_refused(repo):
         verify(repo)
     git(repo, "checkout", "--", "bench/items.jsonl")
     (repo / "seed_chain" / "x.py").write_text("x = 2\n")
-    with pytest.raises(SystemExit, match="uncommitted changes under seed_chain"):
+    with pytest.raises(SystemExit, match="untracked result-affecting files.*seed_chain/x.py"):
         verify(repo)
 
 
