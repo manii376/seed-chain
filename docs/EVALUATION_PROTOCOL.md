@@ -57,7 +57,12 @@ assumption that only a live run can confirm.
 - **Unknown usage [impl]:** a request that failed without reporting usage (for example a 503,
   or a transport error, also inside a call that later succeeded on retry) has **unknown**
   usage. It is never counted as zero tokens or zero cost, and the item is unmatched. Whether
-  such requests are billed has not been established; that needs live-provider validation.
+  such requests are billed has not been established; that needs live-provider validation, and
+  the policy stays conservative until then.
+- **Unknown-usage report [impl]:** `unknown_usage` gives, per arm, the items with unknown
+  usage, the calls involved, their request attempts and retries, and for arm C the items
+  stopped because usage became unknown, the items unmatched for that reason, the items not run
+  because arm B's usage was unknown, and the other unmatched reasons, each counted apart.
 - **Recorded after every call:** the token usage, read back from the call log.
 - **Reported per item:** `budget.label`, `target_tokens`, `actual_tokens`, `deviation_tokens`,
   `deviation_pct` (rounded, display only), `budget_matched`, `stop_reason`,
@@ -100,10 +105,14 @@ assumption that only a live run can confirm.
   in the MCP `final_text`; the closed-book evaluation has none to show.
   - Free-text answers (A, C) keep every line, in order.
   - The team writer returns one JSON entry per sentence, heading, list item or whole table.
-    `join_blocks` (`join-blocks-v1`) joins them deterministically: consecutive list items and
-    table rows stay on their own lines, headings and paragraphs are separated by a blank line,
-    and consecutive prose sentences share a paragraph. Earlier versions joined every sentence
-    into one paragraph.
+    `join_blocks` (`join-blocks-v2`) joins them deterministically: consecutive list items and
+    table rows stay on their own lines (nested items keep their indentation), headings and
+    bold-only label lines such as `**Steps**` are separated by a blank line, and consecutive
+    prose sentences share a paragraph. Earlier versions joined every sentence into one
+    paragraph, and v1 merged a bold-only label into the next sentence.
+  - Only a list marker followed by a space (`- `, `* `, `+ `) is removed from caveat lines
+    and from unsupported-claim judge input (`layout-v2`); bold `**` and other inline formatting
+    are never stripped.
 - **Judge-visible text [impl]:** every arm is rendered as `Answer:` followed by
   `Assumptions and caveats:` with one item per line, or `- None stated.`.
   - Team claim tags (`[C1]`, `[S2]`) and internal identifiers are removed.
@@ -149,12 +158,18 @@ assumption that only a live run can confirm.
   `unverified`. Per arm: items attempted, the count of each outcome, and completion, clean,
   degraded, fallback, failure, interrupted, not-run and unverified rates, each as
   `{value, numerator, denominator}` with the preregistered item count as the denominator.
-- **`pairwise.all_items`:** each pair over **all** preregistered items: wins for each arm,
-  stable ties, position-sensitive, unjudged, not run, items judged, items not judged and why.
-  Every pair has the same denominator.
-- **`pairwise.common_items`:** the same statistics over only the items where every core arm
-  (A, B and C) produced a valid, judgeable answer. Reported separately; never merged with the
-  all-items view.
+- **`pairwise_all_items` (headline):** each pair over **all** preregistered items: wins for
+  each arm, stable ties, position-sensitive, unjudged, not run, items judged, items not judged
+  and why. Every pair has the same denominator. The CLI prints this view first, and its `vsA`
+  column is the all-items comparison against the baseline with its denominator.
+- **`pairwise_common_items`:** the same statistics over only the items where every core arm
+  (A, B and C) produced a valid, judgeable answer.
+- **`pairwise_completed_only`:** a **conditional** quality comparison: per pair, only the items
+  where both arms of that pair produced judgeable answers, so denominators differ by pair.
+  Never overall performance.
+- Every pair entry carries `scope`, `denominator_items`, `preregistered_items` and `coverage`
+  ("N of Z preregistered items"). The legacy `summary.<arm>.pairwise` (items the run finished)
+  is kept for compatibility and labelled `scope: finished_items_legacy`.
 - **Quality with coverage:** each arm's `quality_coverage` reads, for example, `Unsupported-claim
   rate: X over Y of Z preregistered items (W with a genuine completed answer)`. A completed-only
   score is never presented as overall performance, and there is no combined quality/completion
@@ -202,6 +217,16 @@ Benchmark items must supply `expected_answers` where an exact check is possible.
   budget. Search (Tavily/SearXNG) requests are not model requests and are not counted here.
 - **Not a spending limit:** the attempt cap bounds runaway loops. Provider-side credit limits
   are still required.
+- **Every attempt counted once [impl]:** `disclosure.request_attempts` totals finished items,
+  this run's unfinished work (the unfinished item's arms and comparisons, and the arm or
+  judgment that was running) and work discarded by earlier checkpoints on resume, with each
+  part shown (`*_finished_items`, `*_in_progress`, `*_discarded`) for generation and judging.
+  Discarded work is recorded in `metadata.resume_carryover.discarded`, one entry per
+  (source run id, item, arm, kind), inherited along a chain of resumes and de-duplicated by
+  that key, so no attempt is counted twice or dropped. `run_uid` is a random id per run
+  (timestamp file names can collide). Arms reused on resume are counted in the rows, not as
+  discarded. Known tokens and reported cost of discarded work are included; unknown usage keeps
+  `disclosure.generation_tokens.complete` and the reported cost total incomplete.
 - Per arm and per judge operation, the results record calls, failed calls, tokens as reported,
   `reported_cost_usd` (null unless every call reported a charge), `reported_cost_known_usd`
   (a lower bound), estimated cost (separate), latency and calls without usage.
@@ -211,17 +236,25 @@ Benchmark items must supply `expected_answers` where an exact check is possible.
 
 ## 8. Provider and model identity
 
-**[impl]** Every application-model call (A, B, C, ablations), failed calls included where the
-reply carried metadata, records `identity`: requested and returned model, requested provider
-order and quantizations, returned provider, `provider_verification`, `model_verification`,
-`quantization_verification`, `fallback_reported`, `snapshot_drift` and the reasons.
+**[impl]** Every application-model call (A, B, C, ablations) records `identity`
+(`identity-policy-v2`) with explicit fields: `requested_model`, `returned_model`,
+`model_verification_status`, `requested_provider`, `returned_provider`,
+`provider_verification_status`, `requested_quantization`, `returned_quantization`,
+`quantization_verification_status`, `fallback_reported`, `snapshot_drift` and the reasons.
 
-- **States:** `verified` (the reply reports the expected value), `unverified` (nothing to verify
-  against: no pinned provider, or not an OpenRouter endpoint), `mismatch` (a different value,
-  including snapshot drift), `unknown` (not reported). An absent provider field is `unknown`,
-  never `verified`. A correctly built request body is not proof of routing.
-- **Quantization:** requested only. OpenRouter replies report `provider` but not the
-  quantization, so it stays `unknown`.
+- **Call-level statuses:** `verified` (independently supported by returned metadata),
+  `unknown` (a reply arrived but the evidence is unavailable), `mismatch` (returned evidence
+  conflicts with the request, including snapshot drift) and `not_applicable` (no response was
+  received, or nothing was requested to check against: no pinned provider, no requested
+  quantization, or not an OpenRouter endpoint). An absent provider field is `unknown`, never
+  `verified`. A correctly built request body is not proof of routing.
+- **Arm-level status** additionally uses `unverified`: replies arrived and none conflicted, but
+  something was not pinned, so nothing could be verified.
+- **Quantization:** requested only. OpenRouter replies report `provider` but no quantization,
+  so `returned_quantization` is always `null` (never copied from the request) and the status
+  of every answered call is `unknown`. A reply served by DeepInfra does not show that fp8 was
+  used. Quantization is never required for `verified`, and `identity.quantization.verified` is
+  always false; no result claims it was verified.
 - **Snapshots:** dated suffixes must be real calendar dates (`-MM-DD`, `-YYYYMMDD`,
   `-YYYY-MM-DD`, years 2000–2099). The first verified returned id of each requested model is
   the experiment's snapshot; any later different id in any arm is `mismatch` with
@@ -282,12 +315,24 @@ order and quantizations, returned provider, `provider_verification`, `model_veri
   manifest's sha256.
 - **Primary gate:** `seed-chain-eval --mode primary --manifest <file> --benchmark-version <v>`
   refuses to run unless the manifest exists, is committed and clean; the schema is complete;
-  every material exists, is committed and clean, and its blob hash matches both at
-  `materials_commit` and at HEAD; the commit chain holds; `seed_chain/` and `prompts/` have no
-  uncommitted changes; `--prompts` is the preregistered benchmark; the version and tolerance
+  every material exists, is committed at exactly its path as a regular file (not a symbolic
+  link), is clean, and its blob hash matches both at `materials_commit` and at HEAD; the commit
+  chain holds; `--prompts` is the preregistered benchmark; the version and tolerance
   match; and `run_settings` equals the run's result-affecting settings exactly (print them with
   `--print-run-settings`). Primary mode also refuses mock arms, `--limit`, `--ids` and
   `--no-equal-budget`.
+- **Canonical protocol (gate `prereg-gate-v2`):** `files.evaluation_protocol.path` must be
+  exactly `docs/EVALUATION_PROTOCOL.md`. Any other path, a case or path variant
+  (`./docs/...`, `docs/../docs/...`, backslashes, a leading `/`) or a symbolic link is refused,
+  so the gate always checks the real protocol, and an edit after preregistration refuses the
+  run. The result records the protocol path, its preregistered and current sha256, and its
+  status.
+- **Result-affecting files:** no modified, staged, deleted or untracked file may exist under
+  `seed_chain/`, `prompts/`, `pyproject.toml` or `requirements.lock`; each is checked
+  individually (`git status --porcelain -z --untracked-files=all`). Git-ignored files such as
+  `__pycache__` are not reported. Paths outside this scope, such as a user's
+  `.claude/settings.json` or `.codex/`, are not inspected. The check only reads: nothing is
+  staged, cleaned or deleted.
 - **Development mode** is the default. It is labelled `run_mode: development`,
   `preregistered: false`, with a note that it must not be reported as a preregistered or
   provider-pinned experiment. Development uses `benchmarks/prompts.jsonl`, which is public
@@ -314,8 +359,8 @@ regular expressions).
   accounting), `identity_policy` and `preregistration` (manifest hash and commits).
 - A checkpoint written before these versions existed is refused, never reinterpreted.
 - Resume replays the judge-order RNG and refuses on any mismatch, re-establishes the model
-  snapshot from reused calls, and records in `resume_carryover` the request attempts already
-  spent by discarded partial work. A reused arm that is not identity-verified stops a primary
+  snapshot from reused calls, and records in `resume_carryover` the work it discards, exactly
+  once along a chain of resumes (section 7). A reused arm that is not identity-verified stops a primary
   run again.
 - Results are written to a new file every time (exclusive create); earlier files are never
   modified.

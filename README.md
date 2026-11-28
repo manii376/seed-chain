@@ -330,6 +330,18 @@ See [.env.example](.env.example) for the full annotated list. The main ones:
 
 ## Release notes
 
+**MP13.** Formatting and reporting changes only; no measured quality claim.
+
+- `solve`'s `final_text` keeps a bold-only label line such as `**Steps**` on its own line
+  (it was merged into the next sentence) and keeps the indentation of nested list items.
+- Evaluation results: pairwise results are reported as `pairwise_all_items` (the headline),
+  `pairwise_common_items` and `pairwise_completed_only` (conditional), each with its
+  denominator; new `unknown_usage` section; disclosure totals include work in progress and
+  work discarded on resume, each attempt counted once; identity records carry explicit
+  requested/returned quantization fields (`returned_quantization` is always null).
+- Primary mode is bound to `docs/EVALUATION_PROTOCOL.md` and refuses untracked or uncommitted
+  files under `seed_chain/`, `prompts/`, `pyproject.toml` and `requirements.lock`.
+
 **MP11 (user-visible output changes).** These change what the MCP tools return. They are
 formatting and accounting changes, not measured quality improvements.
 
