@@ -74,6 +74,7 @@ VERSIONS = {
     "discarded_work_accounting": "discarded-work-v2",
     "segment_identity": "segment-id-v1",
     "attempt_ledger": al.VERSION,
+    "attempt_accounting": "attempt-id-union-v1",
     "unknown_usage_report": "unknown-usage-v1",
     "answer_layout": answer_format.LAYOUT_VERSION,
     "claim_judge_input": answer_format.JUDGE_INPUT_VERSION,
@@ -1337,6 +1338,88 @@ def summarise(
     return arms
 
 
+def _call_record_ids(rows: list[dict[str, Any]], progress: dict[str, Any] | None,
+                     gone: list[dict[str, Any]]) -> dict[str, list[str]]:  # fmt: skip
+    """Attempt ids found in call records (finished rows, unfinished work, discarded segments),
+    by kind, duplicates kept so they can be reported."""
+    ids: dict[str, list[str]] = {"generation": [], "judge": []}
+
+    def add(calls: list[dict[str, Any]] | None) -> None:
+        for c in calls or []:
+            ids[al.kind_of(c.get("agent"))] += c.get("attempt_ids") or []
+
+    def arms_and_comparisons(arms: dict[str, Any], comps: list[dict[str, Any]]) -> None:
+        for a in arms.values():
+            add(a.get("call_log"))
+            add((a.get("judge_usage") or {}).get("call_log"))
+        for c in comps:
+            for j in c["judgments"]:
+                add((j.get("judge_usage") or {}).get("call_log"))
+
+    for r in rows:
+        arms_and_comparisons(r["arms"], r.get("comparisons", []))
+    cur = (progress or {}).get("current_item") or {}
+    arms_and_comparisons(cur.get("arms") or {}, cur.get("comparisons") or [])
+    add(((progress or {}).get("running_arm") or {}).get("calls"))
+    for e in gone:
+        ids[e["kind"]] += e.get("attempt_ids") or []
+    return ids
+
+
+def attempt_union(records: dict[str, dict[str, Any]], live: bool,
+                  call_ids: dict[str, list[str]], unidentified: dict[str, int]) -> dict[str, Any]:  # fmt: skip
+    """One canonical entry per attempt id over the ledger and the call records; every id counts
+    once. Sent = reached dispatch_started or later in the ledger, or present in a call record
+    (a call record exists only for a sent attempt). A reservation that was never dispatched is
+    not sent. Attempts known only as counts (records without ids) are added and make the total
+    non-authoritative."""
+    out: dict[str, Any] = {}
+    for kind in ("generation", "judge"):
+        in_calls = set(call_ids[kind])
+        led = {
+            a: r for a, r in records.items() if r.get("kind", al.kind_of(r.get("agent"))) == kind
+        }
+        states = {a: al.resolve(r.get("state"), live=live) for a, r in led.items()}
+        dispatched = {a for a, s in states.items() if s not in (al.RESERVED, al.NOT_DISPATCHED)}
+        sent = dispatched | in_calls
+        ledger_only = dispatched - in_calls
+        recovered = [led[a] for a in ledger_only
+                     if led[a].get("usage_prompt_tokens") is not None
+                     and led[a].get("usage_completion_tokens") is not None]  # fmt: skip
+        c = Counter(states[a] for a in sent if a in states)
+        out[kind] = {
+            "attempts_sent": len(sent) + unidentified[kind],
+            "unique_attempt_ids": len(sent),
+            "confirmed_response_received": c[al.RECEIVED],
+            "confirmed_transport_failed": c[al.TRANSPORT_FAILED],
+            "uncertain_in_flight": c[al.INTERRUPTED] + c[al.IN_FLIGHT],
+            "reserved_not_dispatched": sum(
+                1
+                for a, s in states.items()
+                if s in (al.RESERVED, al.NOT_DISPATCHED) and a not in in_calls
+            ),  # fmt: skip
+            "in_call_records": len(in_calls),
+            "ledger_without_call_record": len(ledger_only),
+            "usage_recovered_from_ledger": len(recovered),
+            "recovered_tokens": sum(
+                r["usage_prompt_tokens"] + r["usage_completion_tokens"] for r in recovered
+            ),
+            "recovered_cost_known_usd": round(
+                sum(r["reported_cost"] for r in recovered if r.get("reported_cost") is not None), 10
+            ),
+            "ledger_only_usage_unknown": len(ledger_only) - len(recovered),
+            "ledger_only_cost_unknown": sum(
+                1 for a in ledger_only if led[a].get("reported_cost") is None
+            ),
+            # inconsistencies: visible, never silently resolved
+            "call_record_without_ledger": len(in_calls - set(led)),
+            "call_record_but_ledger_not_dispatched": len(in_calls & (set(led) - dispatched)),
+            "duplicate_call_record_ids": len(call_ids[kind]) - len(in_calls),
+            "attempts_without_ids": unidentified[kind],
+        }
+    return out
+
+
 def disclosure(
     rows: list[dict[str, Any]],
     arm_names: list[str],
@@ -1375,28 +1458,34 @@ def disclosure(
                    + part["generation"]["discarded"],
                    "judge": sum(judge_attempts) + part["judge"]["in_progress"]
                    + part["judge"]["discarded"]}  # fmt: skip
-    headline, ledger_view = dict(calls_total), None
-    if ledger:
-        ledger_view = {"authoritative": not ledger.get("problems")
-                       and not ledger.get("prior_missing")}  # fmt: skip
+    headline, ledger_view, union = dict(calls_total), None, None
+    if ledger:  # the evaluation ledger: count by unique attempt id, never by adding counters
+        ids = _call_record_ids(rows, progress, gone)
+        unidentified = {k: max(0, calls_total[k] - len(ids[k])) for k in ("generation", "judge")}
+        union = attempt_union(ledger["records"], ledger["live"], ids, unidentified)
+        ledger_view = {"authoritative": not ledger.get("problems") and not ledger.get("prior_missing")
+                       and not ledger.get("write_failed")}  # fmt: skip
         for k in ("generation", "judge"):
-            lk = ledger[k]
-            settled = lk["attempts_possibly_sent"] - lk["unsettled_attempts"]
-            consistent = settled == calls_total[k]
-            # never below either source: unsettled attempts are in no call record
-            headline[k] = max(
-                lk["attempts_possibly_sent"], calls_total[k] + lk["unsettled_attempts"]
-            )
-            ledger_view[k] = {"possibly_sent": lk["attempts_possibly_sent"],
-                              "confirmed_response_received": lk["confirmed_response_received"],
-                              "confirmed_transport_failed": lk["confirmed_transport_failed"],
-                              "uncertain_in_flight": lk["uncertain_in_flight"],
-                              "reserved_not_dispatched": lk["reserved_not_dispatched"],
-                              "unsettled_attempts": lk["unsettled_attempts"],
-                              "settled_attempts": settled, "settled_matches_call_records": consistent}  # fmt: skip
-            ledger_view["authoritative"] = ledger_view["authoritative"] and consistent
-            if lk["unsettled_attempts"]:  # usage of an unsettled attempt is unknown, never free
-                (gen if k == "generation" else jud).update(complete=False, usd=None)
+            u = union[k]
+            headline[k] = u["attempts_sent"]
+            ledger_view[k] = {**u, "possibly_sent": u["attempts_sent"],
+                              "unsettled_attempts": u["ledger_without_call_record"]}  # fmt: skip
+            ledger_view["authoritative"] = ledger_view["authoritative"] and not (
+                u["call_record_without_ledger"] or u["call_record_but_ledger_not_dispatched"]
+                or u["duplicate_call_record_ids"] or u["attempts_without_ids"])  # fmt: skip
+            cost = gen if k == "generation" else jud
+            if u["ledger_without_call_record"]:  # usage/cost only from what the ledger kept
+                cost["known_usd"] = (
+                    round((cost["known_usd"] or 0) + u["recovered_cost_known_usd"], 10)
+                    or cost["known_usd"]
+                )
+                if u["ledger_only_cost_unknown"]:
+                    cost.update(complete=False, usd=None)
+                elif cost["usd"] is not None:
+                    cost["usd"] = round(cost["usd"] + u["recovered_cost_known_usd"], 10)
+        if ledger.get("write_failed"):  # accounting is no longer guaranteed: never complete
+            gen.update(complete=False, usd=None)
+            jud.update(complete=False, usd=None)
     out: dict[str, Any] = {
         "note": "The team and the token-budget-matched baseline make many more model calls than "
         "the single-call baseline; ratios below are generation calls only (judge calls excluded).",
@@ -1426,11 +1515,18 @@ def disclosure(
         },
         "generation_tokens": {
             "known_total": sum(a.get("total_tokens") or 0 for a in arm_recs)
-            + sum(e["total_tokens_known"] for e in extra["generation"]),
+            + sum(e["total_tokens_known"] for e in extra["generation"])
+            + ((union or {}).get("generation", {}).get("recovered_tokens", 0)),
             "calls_without_usage": tok_unknown,
-            "unsettled_attempts": (ledger or {}).get("generation", {}).get("unsettled_attempts", 0),
+            "unsettled_attempts": (union or {})
+            .get("generation", {})
+            .get("ledger_without_call_record", 0),
+            "usage_recovered_from_ledger": (union or {})
+            .get("generation", {})
+            .get("usage_recovered_from_ledger", 0),
             "complete": tok_unknown == 0
-            and not (ledger or {}).get("generation", {}).get("unsettled_attempts"),
+            and not (union or {}).get("generation", {}).get("ledger_only_usage_unknown")
+            and not (ledger or {}).get("write_failed"),
             "note": "known_total is a lower bound unless complete",
         },  # fmt: skip
         "reported_cost": {
@@ -1797,19 +1893,35 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         },
     )
     report: dict[str, Any] = {"metadata": metadata, "rows": rows}
-    ledger = al.AttemptLedger(path.with_name(path.stem + ".attempts.jsonl"), metadata["run_uid"])
-    metadata["attempt_ledger"] = {"file": ledger.path.name, "version": al.VERSION,
-                                  "imported_attempts": 0, "prior_missing": False}  # fmt: skip
-    if args.resume:  # carry every attempt of the resumed run forward, once per attempt id
-        prior = (metadata.get("resume_carryover") or {}).get("prior_ledger")
+    prior_recs: dict[str, dict[str, Any]] | None = None
+    prior_problems: list[str] = []
+    if args.resume:  # validate the earlier run's ledger before anything new is created
+        co = metadata.get("resume_carryover") or {}
+        prior = co.get("prior_ledger")
         if prior and Path(prior).is_file():
-            recs, problems = al.AttemptLedger.load(Path(prior))
-            ledger.problems += problems
-            metadata["attempt_ledger"]["imported_attempts"] = ledger.import_records(
-                recs, metadata["resume_carryover"]["from_run_uid"]
-            )
-        else:
-            metadata["attempt_ledger"]["prior_missing"] = True  # totals cannot be authoritative
+            prior_recs, prior_problems, header = al.AttemptLedger.read(Path(prior))
+            owner = (header or {}).get("run_uid")
+            native = {r["run_uid"] for r in prior_recs.values()
+                      if r.get("run_uid") and not r.get("imported_from")}  # fmt: skip
+            if (owner and owner != co["from_run_uid"]) or (
+                not owner and native - {co["from_run_uid"]}
+            ):
+                path.unlink(missing_ok=True)  # the empty result file reserved for this run
+                raise SystemExit(f"resume: ledger {Path(prior).name} belongs to run "
+                                 f"{owner or sorted(native)}, not {co['from_run_uid']}")  # fmt: skip
+    metadata["attempt_ledger"] = {"file": path.stem + ".attempts.jsonl", "version": al.VERSION,
+                                  "imported_attempts": 0, "prior_missing": False,
+                                  "write_failed": False}  # fmt: skip
+    try:
+        ledger = al.AttemptLedger(
+            path.with_name(metadata["attempt_ledger"]["file"]), metadata["run_uid"]
+        )
+    except al.LedgerWriteError as e:  # fail closed: no ledger, no model request
+        metadata.update(status=FAILED, finished_at=now_iso(),
+                        infrastructure_error={"kind": "attempt_ledger", "stage": "create", "error": str(e)})  # fmt: skip
+        metadata["attempt_ledger"]["write_failed"] = True
+        write_atomic(path, report)
+        raise
 
     def save(stage: str | None, *, final: bool = False) -> None:
         prog = metadata["progress"]
@@ -1828,8 +1940,11 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         report["summary"] = summarise(rows, names, len(item_ids))
         report["attempt_ledger"] = {**metadata["attempt_ledger"],
                                     **ledger.summary(live=metadata["status"] == RUNNING)}  # fmt: skip
-        report["disclosure"] = disclosure(rows, names, metadata.get("resume_carryover"), prog,
-                                          report["attempt_ledger"])  # fmt: skip
+        report["disclosure"] = disclosure(
+            rows, names, metadata.get("resume_carryover"), prog,
+            {"records": ledger.records, "live": metadata["status"] == RUNNING,
+             "problems": ledger.problems, "prior_missing": metadata["attempt_ledger"]["prior_missing"],
+             "write_failed": bool(ledger.failed)})  # fmt: skip
         try:
             write_atomic(path, report)
         except OSError as e:
@@ -1855,6 +1970,31 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         on_call.ledger = al.LedgerScope(ledger, item_id, label)  # type: ignore[attr-defined]
         return on_call
 
+    def infrastructure_failure(e: al.LedgerWriteError, stage: str) -> None:
+        """The durable accounting failed: stop the run, report it, never as an arm failure."""
+        metadata.update(status=FAILED, finished_at=now_iso(),
+                        infrastructure_error={"kind": "attempt_ledger", "stage": stage, "error": str(e)})  # fmt: skip
+        metadata["progress"]["error"] = f"LedgerWriteError: {e}"
+        metadata["attempt_ledger"]["write_failed"] = True
+        save("aborted")
+        ledger.close()
+
+    try:
+        if args.resume:  # carry every attempt of the resumed run forward, once per attempt id
+            if prior_recs is not None:
+                ledger.problems += prior_problems
+                metadata["attempt_ledger"]["imported_attempts"] = ledger.import_records(
+                    prior_recs, metadata["resume_carryover"]["from_run_uid"])  # fmt: skip
+            else:
+                metadata["attempt_ledger"]["prior_missing"] = True  # not authoritative
+    except al.LedgerWriteError as e:
+        infrastructure_failure(e, "resume_import")
+        raise
+
+    def ledger_ok() -> None:
+        if ledger.failed:  # a write failed somewhere, even if a step swallowed the error
+            raise al.LedgerWriteError(f"attempt ledger write failed earlier: {ledger.failed}")
+
     print(f"checkpoint: {path}", file=sys.stderr)
     save("started")
     try:
@@ -1878,6 +2018,7 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
                         "prior_tokens": base.get("total_tokens") if base.get("tokens_complete") else None,
                     }  # fmt: skip
                 res[a.name] = await run_arm(a, judge, item, search, on_call=hook, context=ctx)
+                ledger_ok()  # never continue to the next arm on a broken ledger
                 res[a.name]["completed_at"] = now_iso()
                 metadata["progress"]["running_arm"] = None
                 save(f"{item['id']}:{a.name}")
@@ -1887,6 +2028,7 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
             for x, y in pairs_for(names):
                 hook = track(item["id"], f"pairwise:{x}:{y}")
                 comps.append(await compare(judge, item, res, x, y, rng, on_call=hook))
+                ledger_ok()
             metadata["progress"]["running_arm"] = None
             rows.append(
                 {
@@ -1900,6 +2042,9 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
             )
             metadata["progress"]["current_item"] = None
             save(f"{item['id']}:done")
+    except al.LedgerWriteError as e:
+        infrastructure_failure(e, "run")
+        raise
     except BaseException as e:  # Ctrl-C and cancellation included; a hard kill cannot be caught
         metadata["status"] = FAILED if isinstance(e, Exception) else INTERRUPTED
         metadata["progress"]["error"] = f"{type(e).__name__}: {e}"
@@ -2048,6 +2193,10 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         report, path = asyncio.run(run(args))
+    except al.LedgerWriteError as e:
+        print(f"stopped: attempt ledger persistence failed ({e}); accounting incomplete",
+              file=sys.stderr)  # fmt: skip
+        return 4
     except RunStopped as e:
         print(f"stopped: {e}", file=sys.stderr)
         return 3

@@ -34,7 +34,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-VERSION = "attempt-ledger-v1"
+VERSION = "attempt-ledger-v2"  # header line, exclusive creation, response metadata
 RESERVED, DISPATCHED = "reserved", "dispatch_started"
 RECEIVED, TRANSPORT_FAILED = "response_received", "transport_failed"
 INTERRUPTED, NOT_DISPATCHED, IN_FLIGHT = (
@@ -52,6 +52,15 @@ _RANK = {
     TRANSPORT_FAILED: 2,
 }  # higher wins; terminal states are final
 JUDGE_AGENTS = {"unsupported_claim_judge", "pairwise_judge"}
+HEADER = "ledger_header"
+
+
+class LedgerWriteError(BaseException):
+    """The durable attempt ledger could not be written: accounting can no longer be guaranteed.
+
+    A BaseException on purpose, like KeyboardInterrupt: no per-step `except Exception` (an arm,
+    a pipeline stage, a judge) may turn it into an ordinary model failure. The ledger latches:
+    after the first failure every further reservation raises too, so no request is sent."""
 
 
 def _now() -> str:
@@ -64,19 +73,40 @@ def kind_of(agent: str | None) -> str:
 
 class AttemptLedger:
     def __init__(self, path: Path, run_uid: str) -> None:
+        """Create a new ledger. The file must not exist (exclusive creation): a run never
+        appends to, or adopts, a ledger it did not create. Its first line is a header naming the
+        run, written durably."""
         self.path, self.run_uid = Path(path), run_uid
         self.records: dict[str, dict[str, Any]] = {}
         self.problems: list[str] = []
-        self._f = open(self.path, "a", encoding="utf-8")  # noqa: SIM115 - kept open for the run
+        self.failed: str | None = None  # set once a write failed: the ledger refuses all writes
+        try:
+            self._f = open(self.path, "x", encoding="utf-8")  # noqa: SIM115 - kept open for the run
+        except FileExistsError as e:
+            raise LedgerWriteError(
+                f"ledger {self.path.name} already exists; refusing to append"
+            ) from e
+        except OSError as e:
+            raise LedgerWriteError(f"cannot create ledger {self.path.name}: {e}") from e
+        self._write({"event": HEADER, "run_uid": run_uid, "version": VERSION, "ts": _now()}, True)
 
     # ------------------------------------------------------------ writing
     def _write(self, event: dict[str, Any], durable: bool) -> None:
-        self._f.write(json.dumps(event, ensure_ascii=False) + "\n")
-        self._f.flush()
-        if durable:  # fsync: this and every earlier line survive a crash from here on
-            os.fsync(self._f.fileno())
+        if self.failed:
+            raise LedgerWriteError(f"ledger unusable after an earlier write failure: {self.failed}")
+        try:
+            self._f.write(json.dumps(event, ensure_ascii=False) + "\n")
+            self._f.flush()
+            if durable:  # fsync: this and every earlier line survive a crash from here on
+                os.fsync(self._f.fileno())
+        except (OSError, ValueError) as e:  # disk full, permission, closed file, fsync failure
+            self.failed = f"{type(e).__name__}: {e}"
+            self.problems.append(f"write failed ({event.get('event')}): {self.failed}")
+            raise LedgerWriteError(f"attempt ledger write failed: {self.failed}") from e
 
     def _apply(self, ev: dict[str, Any]) -> None:
+        if ev.get("event") == HEADER:
+            return
         aid = ev["attempt_id"]
         r = self.records.setdefault(aid, {"attempt_id": aid})
         e = ev["event"]
@@ -120,8 +150,9 @@ class AttemptLedger:
         for aid, rec in records.items():
             self.emit("imported", aid, durable=False, source=source, record=rec)
             n += 1
-        if n:
-            os.fsync(self._f.fileno())  # the whole import is durable before the run starts
+        if n:  # the whole import is durable before the run starts
+            self._write({"event": "import_done", "attempt_id": "-", "source": source,
+                         "count": n, "ts": _now()}, True)  # fmt: skip
         return n
 
     def close(self) -> None:
@@ -131,24 +162,42 @@ class AttemptLedger:
     # ------------------------------------------------------------ reading
     @staticmethod
     def load(path: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
-        """Fold a ledger file into one record per attempt id. A truncated last line (a crash
-        mid-write) is skipped and reported; unresolved attempts become uncertain."""
+        records, problems, _ = AttemptLedger.read(path)
+        return records, problems
+
+    @staticmethod
+    def read(path: Path) -> tuple[dict[str, dict[str, Any]], list[str], dict[str, Any] | None]:
+        """Fold a ledger file into one record per attempt id, plus its header. A truncated or
+        unreadable line (a crash mid-write) is skipped and reported; unresolved attempts become
+        uncertain. Nothing is invented: a record keeps only what its events reported."""
         tmp = AttemptLedger.__new__(AttemptLedger)
         tmp.records, tmp.problems = {}, []
+        header = None
         try:
             lines = Path(path).read_text(encoding="utf-8").splitlines()
         except OSError as e:
-            return {}, [f"ledger unreadable: {type(e).__name__}"]
+            return {}, [f"ledger unreadable: {type(e).__name__}"], None
         for n, line in enumerate(lines, 1):
             if not line.strip():
                 continue
             try:
-                tmp._apply(json.loads(line))
+                ev = json.loads(line)
+                if ev.get("event") == HEADER:
+                    header = header or ev
+                elif ev.get("event") != "import_done":
+                    tmp._apply(ev)
             except (ValueError, KeyError, TypeError, AttributeError):
                 tmp.problems.append(f"line {n} unreadable (truncated write?)")
         for r in tmp.records.values():
             r["state"] = resolve(r.get("state"), live=False)
-        return tmp.records, tmp.problems
+        return tmp.records, tmp.problems, header
+
+    def own_records_run_uids(self) -> set[str]:
+        return {
+            r["run_uid"]
+            for r in self.records.values()
+            if r.get("run_uid") and not r.get("imported_from")
+        }
 
     def summary(self, *, live: bool = True) -> dict[str, Any]:
         return summarise(self.records, live=live, problems=self.problems)
