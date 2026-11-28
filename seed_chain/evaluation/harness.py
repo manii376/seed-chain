@@ -30,6 +30,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from seed_chain import answer_format, identity
+from seed_chain import attempt_ledger as al
 from seed_chain.config import (
     ModelConfig,
     Settings,
@@ -70,9 +71,12 @@ VERSIONS = {
     "selector_reservation": equal_budget.CONTROLLER_VERSION,
     "identity_policy": identity.POLICY_VERSION,
     "request_attempt_accounting": "provider-request-attempts-v1",
-    "discarded_work_accounting": "discarded-work-v1",
+    "discarded_work_accounting": "discarded-work-v2",
+    "segment_identity": "segment-id-v1",
+    "attempt_ledger": al.VERSION,
     "unknown_usage_report": "unknown-usage-v1",
     "answer_layout": answer_format.LAYOUT_VERSION,
+    "claim_judge_input": answer_format.JUDGE_INPUT_VERSION,
     "preregistration_gate": prereg.GATE_VERSION,
 }
 JUDGE_AGENTS = {"unsupported_claim_judge", "pairwise_judge"}  # calls made by the judge model
@@ -434,6 +438,31 @@ def _split(calls: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
             "judge": [c for c in calls if c.get("agent") in JUDGE_AGENTS]}  # fmt: skip
 
 
+def _ids(calls: list[dict[str, Any]]) -> list[str]:
+    return sorted({a for c in calls for a in c.get("attempt_ids") or []})
+
+
+def segment_id(e: dict[str, Any]) -> str:
+    """Stable, collision-resistant id of one discarded-work segment: derived from its source run,
+    item, arm, kind, state and attempt ids, so the same segment read again gets the same id and
+    two segments with different attempts never share one. A segment without attempt ids (MP13
+    and older checkpoints) is identified by its full content instead."""
+    basis = {k: e.get(k) for k in ("source", "item", "arm", "kind", "state")}
+    basis["attempt_ids"] = sorted(e.get("attempt_ids") or [])
+    if not basis["attempt_ids"]:
+        basis.update({k: e.get(k) for k in ("logical_calls", "provider_request_attempts",
+                                            "total_tokens_known", "calls_without_usage",
+                                            "reported_cost_known_usd")})  # fmt: skip
+    digest = hashlib.sha256(json.dumps(basis, sort_keys=True, default=str).encode()).hexdigest()
+    return ("seg-" if basis["attempt_ids"] else "legacy-") + digest[:32]
+
+
+def _with_id(e: dict[str, Any], attempt_ids: list[str]) -> dict[str, Any]:
+    e["attempt_ids"] = attempt_ids
+    e["segment_id"] = segment_id(e)
+    return e
+
+
 def work_entries(source: Any, progress: dict[str, Any]) -> list[dict[str, Any]]:
     """Unfinished work in a checkpoint's progress, one entry per (item, arm or pair, kind):
     finished arms of the unfinished item, its finished comparisons, and the calls of the arm
@@ -441,32 +470,35 @@ def work_entries(source: Any, progress: dict[str, Any]) -> list[dict[str, Any]]:
     out = []
     cur = progress.get("current_item") or {}
     for name, a in (cur.get("arms") or {}).items():  # an arm's own usage fields: generation
-        out.append({"source": source, "item": cur.get("id"), "arm": name, "kind": "generation",
-                    "state": "finished_arm", "reusable": not a.get("error"),
+        out.append(_with_id({"source": source, "item": cur.get("id"), "arm": name,
+                    "kind": "generation", "state": "finished_arm", "reusable": not a.get("error"),
                     "logical_calls": a.get("logical_calls", a.get("model_calls", 0)) or 0,
                     "provider_request_attempts": a.get("provider_request_attempts") or 0,
                     "total_tokens_known": a.get("total_tokens") or 0,
                     "calls_without_usage": a.get("calls_without_usage") or 0,
                     "reported_cost_known_usd": a.get("reported_cost_known_usd"),
-                    "reported_cost_complete": bool(a.get("reported_cost_complete"))})  # fmt: skip
+                    "reported_cost_complete": bool(a.get("reported_cost_complete"))},
+                    _ids(a.get("call_log") or [])))  # fmt: skip
         if (a.get("judge_usage") or {}).get("call_log"):
-            out.append({"source": source, "item": cur.get("id"), "arm": name, "kind": "judge",
-                        "state": "finished_arm", "reusable": not a.get("error"),
-                        **calls_record(a["judge_usage"]["call_log"])})  # fmt: skip
+            jc = a["judge_usage"]["call_log"]
+            out.append(_with_id({"source": source, "item": cur.get("id"), "arm": name,
+                                 "kind": "judge", "state": "finished_arm",
+                                 "reusable": not a.get("error"), **calls_record(jc)}, _ids(jc)))  # fmt: skip
     for c in cur.get("comparisons") or []:
         calls = [
             x for j in c["judgments"] for x in (j.get("judge_usage") or {}).get("call_log", [])
         ]
         if calls:
-            out.append({"source": source, "item": cur.get("id"), "arm": "pairwise:" + ":".join(c["pair"]),
-                        "kind": "judge", "state": "finished_comparison", "reusable": False,
-                        **calls_record(calls)})  # fmt: skip
+            out.append(_with_id({"source": source, "item": cur.get("id"),
+                                 "arm": "pairwise:" + ":".join(c["pair"]), "kind": "judge",
+                                 "state": "finished_comparison", "reusable": False,
+                                 **calls_record(calls)}, _ids(calls)))  # fmt: skip
     run = progress.get("running_arm") or {}
     for kind, calls in _split(run.get("calls") or []).items():
         if calls:
-            out.append({"source": source, "item": run.get("item"), "arm": run.get("arm"),
-                        "kind": kind, "state": "running", "reusable": False,
-                        **calls_record(calls)})  # fmt: skip
+            out.append(_with_id({"source": source, "item": run.get("item"), "arm": run.get("arm"),
+                                 "kind": kind, "state": "running", "reusable": False,
+                                 **calls_record(calls)}, _ids(calls)))  # fmt: skip
     return out
 
 
@@ -478,22 +510,40 @@ def _run_uid(pm: dict[str, Any]) -> str:
 def carryover(path: Path, pm: dict[str, Any], partial: dict[str, Any] | None) -> dict[str, Any]:
     """Work of the resumed checkpoint that this run discards (it is re-run), plus everything its
     own predecessors discarded. Reused arms are not included: their calls are counted in this
-    run's rows. Entries are keyed (source checkpoint, item, arm, kind), so a chain of resumes
-    counts every discarded attempt exactly once."""
+    run's rows. Every segment has a `segment_id` (see segment_id); segments are de-duplicated by
+    it, so the same segment met again counts once and distinct segments are never merged, even
+    when they share run, item, arm and kind. Two older segments without attempt ids whose
+    content is identical cannot be told apart: one is kept and `ambiguous_legacy_duplicates`
+    marks the totals as not exact."""
     entries = [e for e in work_entries(_run_uid(pm), pm.get("progress") or {})
                if not e.pop("reusable")]  # fmt: skip
-    prior = (pm.get("resume_carryover") or {}).get("discarded") or []
+    prior = [dict(e) for e in (pm.get("resume_carryover") or {}).get("discarded") or []]
+    ambiguous = 0
+    seen_prior: set[str] = set()
+    for e in prior:  # MP13 entries have no id: a stable content-derived one, never a new random id
+        e.setdefault("attempt_ids", [])
+        e["segment_id"] = e.get("segment_id") or segment_id(e)
+        if e["segment_id"] in seen_prior and e["segment_id"].startswith("legacy-"):
+            ambiguous += 1  # two identical legacy records: indistinguishable
+        seen_prior.add(e["segment_id"])
     seen, unique = set(), []
     for e in [*prior, *entries]:
-        key = (e["source"], e["item"], e["arm"], e["kind"])
-        if key not in seen:
-            seen.add(key)
+        if e["segment_id"] not in seen:
+            seen.add(e["segment_id"])
             unique.append(e)
+    totals = work_totals(unique)
+    ambiguous += (pm.get("resume_carryover") or {}).get("ambiguous_legacy_duplicates", 0)
     return {
         "from": str(path),
         "from_evaluation_id": pm.get("evaluation_id"),
+        "from_run_uid": _run_uid(pm),
+        "prior_ledger": (
+            str(path.with_name(pm["attempt_ledger"]["file"])) if pm.get("attempt_ledger") else None
+        ),
         "discarded": unique,
-        "totals": work_totals(unique),
+        "totals": totals,
+        "ambiguous_legacy_duplicates": ambiguous,
+        "exact": ambiguous == 0 and not any(t["duplicate_attempt_ids"] for t in totals.values()),
         # MP11 fields, kept: this resume's discarded generation attempts and arms only
         "discarded_provider_request_attempts": sum(
             e["provider_request_attempts"] for e in entries if e["kind"] == "generation"),
@@ -506,10 +556,19 @@ def work_totals(entries: list[dict[str, Any]]) -> dict[str, Any]:
     out = {}
     for kind in ("generation", "judge"):
         es = [e for e in entries if e["kind"] == kind]
+        with_ids = [a for e in es for a in e.get("attempt_ids") or []]
+        unique_ids = set(with_ids)
         out[kind] = {
             "entries": len(es),
+            "segment_ids": [e.get("segment_id") for e in es],
             "logical_calls": sum(e["logical_calls"] for e in es),
-            "provider_request_attempts": sum(e["provider_request_attempts"] for e in es),
+            # by attempt id where known (an attempt in two merged segments counts once), plus
+            # attempts a segment reports beyond its ids (older records carry no ids)
+            "provider_request_attempts": len(unique_ids)
+            + sum(
+                max(0, e["provider_request_attempts"] - len(e.get("attempt_ids") or [])) for e in es
+            ),
+            "duplicate_attempt_ids": len(with_ids) - len(unique_ids),
             "total_tokens_known": sum(e["total_tokens_known"] for e in es),
             "calls_without_usage": sum(e["calls_without_usage"] for e in es),
             "reported_cost": cost_total(es) if es else None,
@@ -564,7 +623,7 @@ class Arm:
     def runner(self, on_call: CallHook | None = None) -> Runner:  # fresh per item: per-run usage
         s = self.settings
         return Runner(self.provider, self.cfg, s.max_calls_per_job, s.max_retries, s.concurrency,
-                      on_call, guard=self.guard)  # fmt: skip
+                      on_call, guard=self.guard, ledger=getattr(on_call, "ledger", None))  # fmt: skip
 
 
 async def judge_unsupported(
@@ -716,9 +775,13 @@ async def run_arm(
     if why := judgeable(row):
         row["unsupported"] = _not_run(why)
         return row
-    row["unsupported"], row["judge_usage"] = await judge_unsupported(
-        judge, item, answer_format.sentences(row["judge_text"]), on_call
-    )
+    prose = answer_format.sentences(row["judge_text"])
+    row["claim_judge_input"] = {  # what the claim judge saw, apart from answer and judge_text
+        "version": answer_format.JUDGE_INPUT_VERSION,
+        "sentences": len(prose),
+        "code_blocks_excluded": answer_format.code_blocks(row["judge_text"]),
+    }
+    row["unsupported"], row["judge_usage"] = await judge_unsupported(judge, item, prose, on_call)
     return row
 
 
@@ -1279,9 +1342,12 @@ def disclosure(
     arm_names: list[str],
     resume: dict[str, Any] | None = None,
     progress: dict[str, Any] | None = None,
+    ledger: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Totals over finished items, this run's unfinished work (`progress`) and the work earlier
-    checkpoints discarded (`resume`), each actual attempt counted exactly once."""
+    checkpoints discarded (`resume`), from settled call records; and, with the durable attempt
+    ledger, every dispatched attempt by attempt id, including attempts whose call never settled
+    (interrupted in flight), which no call record contains."""
     arm_recs = [r["arms"][n] for r in rows for n in arm_names]
     judge_recs = (
         [a["judge_usage"] for r in rows for a in r["arms"].values() if a.get("judge_usage")]
@@ -1305,16 +1371,42 @@ def disclosure(
     tok_unknown = sum(a.get("calls_without_usage") or 0 for a in arm_recs) + sum(
         e["calls_without_usage"] for e in extra["generation"]
     )
+    calls_total = {"generation": rows_gen + part["generation"]["in_progress"]
+                   + part["generation"]["discarded"],
+                   "judge": sum(judge_attempts) + part["judge"]["in_progress"]
+                   + part["judge"]["discarded"]}  # fmt: skip
+    headline, ledger_view = dict(calls_total), None
+    if ledger:
+        ledger_view = {"authoritative": not ledger.get("problems")
+                       and not ledger.get("prior_missing")}  # fmt: skip
+        for k in ("generation", "judge"):
+            lk = ledger[k]
+            settled = lk["attempts_possibly_sent"] - lk["unsettled_attempts"]
+            consistent = settled == calls_total[k]
+            # never below either source: unsettled attempts are in no call record
+            headline[k] = max(
+                lk["attempts_possibly_sent"], calls_total[k] + lk["unsettled_attempts"]
+            )
+            ledger_view[k] = {"possibly_sent": lk["attempts_possibly_sent"],
+                              "confirmed_response_received": lk["confirmed_response_received"],
+                              "confirmed_transport_failed": lk["confirmed_transport_failed"],
+                              "uncertain_in_flight": lk["uncertain_in_flight"],
+                              "reserved_not_dispatched": lk["reserved_not_dispatched"],
+                              "unsettled_attempts": lk["unsettled_attempts"],
+                              "settled_attempts": settled, "settled_matches_call_records": consistent}  # fmt: skip
+            ledger_view["authoritative"] = ledger_view["authoritative"] and consistent
+            if lk["unsettled_attempts"]:  # usage of an unsettled attempt is unknown, never free
+                (gen if k == "generation" else jud).update(complete=False, usd=None)
     out: dict[str, Any] = {
         "note": "The team and the token-budget-matched baseline make many more model calls than "
         "the single-call baseline; ratios below are generation calls only (judge calls excluded).",
         "request_attempts": {
-            "generation": rows_gen
-            + part["generation"]["in_progress"]
-            + part["generation"]["discarded"],
-            "judge": sum(judge_attempts)
-            + part["judge"]["in_progress"]
-            + part["judge"]["discarded"],
+            "generation_from_call_records": calls_total["generation"],
+            "judge_from_call_records": calls_total["judge"],
+            "ledger": ledger_view,
+            # possibly sent, uncertain in-flight attempts included (never confirmed receipts)
+            "generation": headline["generation"],
+            "judge": headline["judge"],
             "generation_finished_items": rows_gen,
             "generation_in_progress": part["generation"]["in_progress"],
             "generation_discarded": part["generation"]["discarded"],
@@ -1336,7 +1428,9 @@ def disclosure(
             "known_total": sum(a.get("total_tokens") or 0 for a in arm_recs)
             + sum(e["total_tokens_known"] for e in extra["generation"]),
             "calls_without_usage": tok_unknown,
-            "complete": tok_unknown == 0,
+            "unsettled_attempts": (ledger or {}).get("generation", {}).get("unsettled_attempts", 0),
+            "complete": tok_unknown == 0
+            and not (ledger or {}).get("generation", {}).get("unsettled_attempts"),
             "note": "known_total is a lower bound unless complete",
         },  # fmt: skip
         "reported_cost": {
@@ -1703,6 +1797,19 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         },
     )
     report: dict[str, Any] = {"metadata": metadata, "rows": rows}
+    ledger = al.AttemptLedger(path.with_name(path.stem + ".attempts.jsonl"), metadata["run_uid"])
+    metadata["attempt_ledger"] = {"file": ledger.path.name, "version": al.VERSION,
+                                  "imported_attempts": 0, "prior_missing": False}  # fmt: skip
+    if args.resume:  # carry every attempt of the resumed run forward, once per attempt id
+        prior = (metadata.get("resume_carryover") or {}).get("prior_ledger")
+        if prior and Path(prior).is_file():
+            recs, problems = al.AttemptLedger.load(Path(prior))
+            ledger.problems += problems
+            metadata["attempt_ledger"]["imported_attempts"] = ledger.import_records(
+                recs, metadata["resume_carryover"]["from_run_uid"]
+            )
+        else:
+            metadata["attempt_ledger"]["prior_missing"] = True  # totals cannot be authoritative
 
     def save(stage: str | None, *, final: bool = False) -> None:
         prog = metadata["progress"]
@@ -1719,7 +1826,10 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         report["identity"] = identity_report(rows, names, item_ids, part, mode,
                                              guard.snapshots, judge_guard.snapshots)  # fmt: skip
         report["summary"] = summarise(rows, names, len(item_ids))
-        report["disclosure"] = disclosure(rows, names, metadata.get("resume_carryover"), prog)
+        report["attempt_ledger"] = {**metadata["attempt_ledger"],
+                                    **ledger.summary(live=metadata["status"] == RUNNING)}  # fmt: skip
+        report["disclosure"] = disclosure(rows, names, metadata.get("resume_carryover"), prog,
+                                          report["attempt_ledger"])  # fmt: skip
         try:
             write_atomic(path, report)
         except OSError as e:
@@ -1730,7 +1840,8 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
     last_call_save = 0.0
 
     def track(item_id: str, label: str) -> CallHook:
-        """Record each settled call of an arm/judge in progress.running_arm and checkpoint it."""
+        """Record each settled call of an arm/judge in progress.running_arm and checkpoint it.
+        The hook carries the ledger scope for the runners of this arm/judgment."""
         live: dict[str, Any] = {"item": item_id, "arm": label, "started_at": now_iso(), "calls": []}
         metadata["progress"]["running_arm"] = live
 
@@ -1741,6 +1852,7 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
                 last_call_save = time.monotonic()
                 save(None)
 
+        on_call.ledger = al.LedgerScope(ledger, item_id, label)  # type: ignore[attr-defined]
         return on_call
 
     print(f"checkpoint: {path}", file=sys.stderr)
@@ -1792,11 +1904,13 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         metadata["status"] = FAILED if isinstance(e, Exception) else INTERRUPTED
         metadata["progress"]["error"] = f"{type(e).__name__}: {e}"
         metadata["finished_at"] = now_iso()
-        save("aborted")
+        save("aborted")  # in-flight attempts are reported uncertain (interrupted_unknown)
+        ledger.close()
         raise
     metadata["status"] = COMPLETED
     metadata["finished_at"] = now_iso()
     save("finished", final=True)
+    ledger.close()
     return report, path
 
 

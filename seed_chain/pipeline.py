@@ -1350,7 +1350,9 @@ class Pipeline:
 
 
 def render_text(final: FinalAnswer, sources: list[dict[str, Any]] | None = None) -> str:
-    text = join_blocks([f"{s.sentence} [{', '.join(s.claims)}]" for s in final.answer])
+    text = join_blocks(
+        [s.sentence for s in final.answer], [f"[{', '.join(s.claims)}]" for s in final.answer]
+    )  # never inside code
     if final.assumptions_section:
         text += "\n\nAssumptions:\n" + "\n".join(
             f"- {s.sentence} [{', '.join(s.claims)}]" for s in final.assumptions_section

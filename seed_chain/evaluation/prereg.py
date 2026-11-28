@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess  # noqa: S404 - git only, fixed argument lists
 from datetime import datetime
 from pathlib import Path
@@ -72,7 +73,11 @@ CANONICAL_PROTOCOL = "docs/EVALUATION_PROTOCOL.md"
 # so the run commit describes exactly the code, prompts and dependencies that ran. Paths outside
 # them (e.g. a user's .claude/settings.json or .codex/) are not inspected and never touched.
 RESULT_AFFECTING_PATHS = ("seed_chain", "prompts", "pyproject.toml", "requirements.lock")
-GATE_VERSION = "prereg-gate-v2"
+GATE_VERSION = "prereg-gate-v3"
+# Generated caches that cannot change what runs: the only ignored files allowed under
+# RESULT_AFFECTING_PATHS. Matched per path component / suffix, never as a broad glob.
+CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
+CACHE_SUFFIXES = (".pyc", ".pyo")
 
 
 class PreregistrationError(SystemExit):
@@ -87,11 +92,14 @@ def run_settings(metadata: dict[str, Any]) -> dict[str, Any]:
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    # GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE ... could point git at another index or tree
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         return subprocess.run(  # noqa: S603
             ["git", *args],  # noqa: S607
             cwd=root,
             capture_output=True,
+            env=env,
             timeout=30,
             check=False,  # noqa: S607
         )
@@ -150,6 +158,44 @@ def dirty_paths(root: Path, paths: tuple[str, ...] = RESULT_AFFECTING_PATHS) -> 
                 i += 1
         i += 1
     return out
+
+
+def index_flag_paths(root: Path, paths: tuple[str, ...] = RESULT_AFFECTING_PATHS) -> list[str]:
+    """Tracked files under `paths` marked assume-unchanged or skip-worktree: `git status` does
+    not report their changes, so they are refused whether or not they were changed. Read-only:
+    the flags are reported, never cleared."""
+    r = _git(root, "ls-files", "-v", "-z", "--", *paths)
+    if r.returncode != 0:
+        raise _fail("git ls-files failed")
+    out = []
+    for e in r.stdout.decode("utf-8", "replace").split("\0"):
+        if len(e) > 2:
+            tag, path = e[0], e[2:]
+            if tag == "S" or tag.islower():  # S: skip-worktree; lowercase: assume-unchanged
+                out.append(f"{'skip-worktree' if tag in 'Ss' else 'assume-unchanged'} {path}")
+    return out
+
+
+def _is_cache(path: str) -> bool:
+    parts = path.split("/")
+    return any(p in CACHE_DIRS for p in parts[:-1]) or path.endswith(CACHE_SUFFIXES)
+
+
+def ignored_paths(root: Path, paths: tuple[str, ...] = RESULT_AFFECTING_PATHS) -> list[str]:
+    """Git-ignored files under `paths` (by any .gitignore, .git/info/exclude or the global
+    core.excludesFile), except generated caches: an ignored module or prompt would run without
+    being in the run commit."""
+    r = _git(root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", *paths)
+    if r.returncode != 0:
+        raise _fail("git ls-files failed")
+    return [f"ignored {p}" for p in r.stdout.decode("utf-8", "replace").split("\0")
+            if p and not _is_cache(p)]  # fmt: skip
+
+
+def unsafe_conditions(root: Path) -> list[str]:
+    """Every reason the working tree may differ from the run commit within the result-affecting
+    scope: changes, untracked files, index flags hiding changes, ignored files."""
+    return dirty_paths(root) + index_flag_paths(root) + ignored_paths(root)
 
 
 def _blob_sha(root: Path, commit: str, rel: str) -> str | None:
@@ -212,10 +258,11 @@ def verify(
         raise _fail("materials_commit must be a strict ancestor of the commit adding the manifest")
     if not _ok(root, "merge-base", "--is-ancestor", manifest_commit, head):
         raise _fail("the manifest commit is not an ancestor of the run commit")
-    if dirty := dirty_paths(root):
+    if dirty := unsafe_conditions(root):
         raise _fail(
-            "uncommitted or untracked result-affecting files (the run commit would not describe "
-            f"what runs): {', '.join(dirty[:10])}" + (" ..." if len(dirty) > 10 else "")
+            "uncommitted or untracked result-affecting files, or files hidden by index flags or "
+            f"ignore rules (the run commit would not describe what runs): {', '.join(dirty[:10])}"
+            + (" ..." if len(dirty) > 10 else "")
         )
     if m["files"]["evaluation_protocol"]["path"] != CANONICAL_PROTOCOL:
         raise _fail(f"files.evaluation_protocol must be exactly {CANONICAL_PROTOCOL!r}, not "

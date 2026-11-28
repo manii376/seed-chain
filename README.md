@@ -330,6 +330,17 @@ See [.env.example](.env.example) for the full annotated list. The main ones:
 
 ## Release notes
 
+**MP16.** Accounting, gate and formatting hardening; no measured quality claim.
+
+- `solve`'s `final_text` keeps fenced code blocks verbatim (also when the writer split one
+  across entries), with claim tags after the closing fence instead of inside the code;
+  horizontal rules and lettered lists (`a)`) keep their own lines. Call records in traces carry
+  `logical_call_id` and `attempt_ids`.
+- Evaluations write a durable per-attempt ledger (`<result>.attempts.jsonl`) before each
+  request is sent; an interrupted in-flight request is reported as uncertain, never dropped.
+- Primary mode also refuses `assume-unchanged`/`skip-worktree` files and Git-ignored source or
+  prompt files under the protected paths.
+
 **MP13.** Formatting and reporting changes only; no measured quality claim.
 
 - `solve`'s `final_text` keeps a bold-only label line such as `**Steps**` on its own line

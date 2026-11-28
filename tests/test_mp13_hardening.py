@@ -452,7 +452,8 @@ def _interrupt(rep, item_id, arm_name, src, attempts, running_calls=(), cost=0.0
     """Make a finished result look like a checkpoint stopped on `item_id`: rows after the first
     removed, one failed arm, and calls of an arm that was running."""
     rep["rows"] = rep["rows"][:1]
-    src = {k: v for k, v in src.items() if k not in ("judge_usage", "unsupported")}  # never judged
+    # a failed arm is never judged, and its calls are not the copied arm's calls
+    src = {k: v for k, v in src.items() if k not in ("judge_usage", "unsupported", "call_log")}
     failed = {**src, "arm": arm_name, "error": "ProviderError: HTTP 503",
               "provider_request_attempts": attempts, "logical_calls": attempts,
               "total_tokens": 100 * attempts, "calls_without_usage": 0,
@@ -499,7 +500,8 @@ def test_discarded_work_with_known_usage_is_counted(env):
     ]
     ra = new["disclosure"]["request_attempts"]
     finished = sum(a["provider_request_attempts"] for r in new["rows"] for a in r["arms"].values())
-    assert ra["generation_discarded"] == 9 and ra["generation"] == finished + 9
+    assert ra["generation_discarded"] == 9 and ra["generation_from_call_records"] == finished + 9
+    assert ra["generation"] >= finished + 9  # the ledger also knows the deleted rows' attempts
     assert ra["judge_discarded"] == 1
     assert new["disclosure"]["generation_tokens"]["complete"] is True
 
@@ -558,8 +560,12 @@ def test_reused_arms_are_counted_in_rows_not_as_discarded(env):
         == ok_arm["provider_request_attempts"]
     )
     ra = new["disclosure"]["request_attempts"]
-    assert ra["generation"] == sum(a["provider_request_attempts"] for r in new["rows"]
-                                   for a in r["arms"].values())  # fmt: skip
+    rows_total = sum(
+        a["provider_request_attempts"] for r in new["rows"] for a in r["arms"].values()
+    )
+    assert ra["generation_from_call_records"] == rows_total
+    # the ledger also remembers the attempts of the rows this test deleted from the checkpoint
+    assert ra["generation"] >= rows_total
 
 
 def test_carryover_deduplicates_an_inherited_entry():
