@@ -9,6 +9,13 @@ implemented and tested with mock providers. **No result has been achieved, and n
 The durable protocol is `docs/EVALUATION_PROTOCOL.md`. This report records what MP9 changed and
 how it was tested.
 
+> **Superseded terms (MP11).** Arm C, called "equal-budget" below, is now named the
+> **token-budget-matched baseline**: it matches reported input and output tokens, which does not
+> establish equal underlying compute (cost and latency are measured separately). The judge now
+> sees `Answer 1`/`Answer 2`, not A/B. The 120 per-job limit now counts every outbound model
+> HTTP attempt, not logical calls. The result key `equal_budget` is unchanged. See
+> `docs/MP11_EVALUATION_INTEGRITY_REMEDIATION.md`.
+
 ## 1. Verdict
 
 **Complete at code level, mock-tested.**

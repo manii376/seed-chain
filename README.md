@@ -217,14 +217,23 @@ seed-chain-eval --ablations all                               # one extra team a
 
 - A, the standard baseline: one direct answer.
 - B, the Seed Chain team.
-- C, the equal-budget baseline: the same single model writes independent candidates and picks
-  one itself, using about the same total tokens as B on that item (within 5%, or the item is
-  marked `budget_matched: false`).
+- C, the token-budget-matched baseline: the same single model writes independent candidates and
+  picks one itself, using about the same reported tokens as B on that item (within 5%, compared
+  exactly, or the item is marked `budget_matched: false`). Matching reported tokens does not
+  establish equal underlying compute; cost and latency are measured separately.
 
-Every pair (A–B, A–C, B–C) is judged twice with neutral labels, once in each order. The result
-for a pair is one of: a stable win, a stable tie, position-sensitive, unjudged or not run. A team
-fallback to the baseline is never judged or scored as a team answer; it is reported as
-`fallback_rate`. All answers share one answer format (`prompts/shared/answer_format.md`).
+Every pair (A–B, A–C, B–C) is judged twice under the neutral labels `Answer 1` and `Answer 2`,
+once in each order. The result for a pair is one of: a stable win, a stable tie,
+position-sensitive, unjudged or not run. A team fallback to the baseline is never judged or
+scored as a team answer. Every preregistered item keeps an outcome for every arm (clean or
+degraded completion, fallback, failed, interrupted, not run, unverified), every rate carries its
+numerator and denominator, and pairwise results are reported over all items and, separately,
+over the items where all three arms produced a judgeable answer. All answers share one answer
+format (`prompts/shared/answer_format.md`).
+
+Runs are `--mode development` (default: provider identity recorded, never enforced, never
+reported as preregistered) or `--mode primary` (requires a committed preregistration manifest
+and a verified provider and model snapshot on every application-model reply; see the protocol).
 
 Prompts are in `benchmarks/prompts.jsonl`. These are public examples from unrelated fields, not the
 judges' prompts. Results are written to `results/<timestamp>.json`, covering:
@@ -303,7 +312,7 @@ See [.env.example](.env.example) for the full annotated list. The main ones:
 | `SEED_MODEL` | `qwen/qwen3-14b` | model name (all runtime roles and the baseline) |
 | `SEED_TEMPERATURE` | per prompt | overrides every prompt's temperature |
 | `SEED_MAX_TOKENS` | 8192 | max output tokens per call (reasoning counts against it); a reply cut off at this limit fails the call |
-| `SEED_MAX_CALLS_PER_JOB` | 120 | budget per job; values above 120 are refused at startup |
+| `SEED_MAX_CALLS_PER_JOB` | 120 | outbound model HTTP request attempts per job (every retry and JSON re-ask counts; none is sent after the cap); values above 120 are refused at startup. Not a spending limit: set a credit limit on the provider account |
 | `SEED_MODEL_SEED` | 1234 | OpenAI-standard `seed`, sent to every server (`none` to omit) |
 | `SEED_PROVIDER_ORDER` / `SEED_QUANTIZATIONS` / `SEED_ALLOW_FALLBACKS` | `deepinfra/fp8` / `fp8` / `false` | OpenRouter routing (sent only to openrouter.ai); `none` clears a list |
 | `SEED_REASONING` | `off` | OpenRouter reasoning: `off` sends `{"enabled": false}`; `minimal`/`low`/`medium`/`high` send `{"effort": ...}` |
@@ -318,6 +327,23 @@ See [.env.example](.env.example) for the full annotated list. The main ones:
 | `SEED_TRANSPORT` / `SEED_HOST` / `PORT` | `stdio` / `127.0.0.1` / 8000 | server transport, bind address, port (container: `streamable-http` / `0.0.0.0` / 8000) |
 | `SEED_TEAM_*`, `SEED_BASELINE_*` | fall back to `SEED_*` | evaluation arms (keep identical) |
 | `SEED_JUDGE_*` | OpenRouter, `google/gemini-3.8-flash`, **no key**, `google-ai-studio`, reasoning `low`, 8192 tokens | evaluation judge; needs its own `SEED_JUDGE_API_KEY`; never inherits the application's key, routing, reasoning or budget |
+
+## Release notes
+
+**MP11 (user-visible output changes).** These change what the MCP tools return. They are
+formatting and accounting changes, not measured quality improvements.
+
+- `baseline` and `solve` follow the same shared answer format, which now explicitly allows
+  headings, bulleted and numbered lists, and Markdown tables.
+- `solve`'s `final_text` keeps the team writer's structure: list items and table rows stay on
+  their own lines, and headings and paragraphs are separated, instead of every sentence being
+  joined into one paragraph. Claim tags are still appended per sentence.
+- The per-job limit (`SEED_MAX_CALLS_PER_JOB`, 120) now counts every outbound model HTTP
+  attempt, including transport retries and JSON re-asks. Jobs that retry often reach it sooner
+  and fall back to the disclosed baseline. Traces report `calls` (logical) and
+  `provider_request_attempts` separately.
+- A model call whose request failed without reporting usage now counts as unknown usage, never
+  as zero tokens, so such jobs report no cost estimate.
 
 ## Known limitations
 
