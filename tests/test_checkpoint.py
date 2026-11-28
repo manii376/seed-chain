@@ -95,6 +95,7 @@ def test_final_result_is_compatible(env, capsys):
         "pairwise_common_items",
         "pairwise_completed_only",
         "unknown_usage",
+        "attempt_ledger",
         "identity",
     }
     md = rep["metadata"]
@@ -265,6 +266,11 @@ def test_hard_kill_after_baseline_resumes_without_repeating_calls(env, monkeypat
         k: {x: y for x, y in v.items() if "latency" not in x} if isinstance(v, dict) else v
         for k, v in d.items()
     }
+    # the copied checkpoint has no ledger file next to it (a simulated kill): the resumed run
+    # says so and does not call its ledger authoritative; every other figure is equal
+    led = new["disclosure"]["request_attempts"].pop("ledger")
+    full["disclosure"]["request_attempts"].pop("ledger")
+    assert new["metadata"]["attempt_ledger"]["prior_missing"] is True and not led["authoritative"]
     assert no_wall_clock(new["disclosure"]) == no_wall_clock(full["disclosure"])
     pos = [[c["first_positions"] for c in r["comparisons"]] for r in new["rows"]]
     assert pos == [[c["first_positions"] for c in r["comparisons"]] for r in full["rows"]]
