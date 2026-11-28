@@ -9,6 +9,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any, Protocol, TypeVar
 
 import httpx
@@ -46,7 +47,18 @@ class ModelMismatch(ProviderError):
 
 
 class BudgetExceeded(RuntimeError):  # deliberately not a ProviderError: never swallowed per step
-    pass
+    """The job may send no more model requests (its request-attempt budget is spent)."""
+
+    kind = "budget"  # fallback.kind (API-stable); the message names the request-attempt cap
+    attempts: int | None = None  # HTTP attempts of the interrupted call that were sent
+    completion: Completion | None = None  # usage of rejected replies of that call, if any
+
+
+class IdentityUnverified(BudgetExceeded):
+    """Primary-run identity policy: a reply could not be attributed to the pinned provider and
+    model snapshot, so the job stops generating (a BudgetExceeded so no step swallows it)."""
+
+    kind = "identity_unverified"
 
 
 @dataclass
@@ -59,6 +71,8 @@ class LLMRequest:
     json_mode: bool = False
     variables: dict[str, str] = field(default_factory=dict)  # only read by MockProvider
     seed: int | None = None  # per-call seed (arm C candidates); None: the configured seed
+    # called immediately before every outbound HTTP attempt; raises BudgetExceeded at the cap
+    before_send: Callable[[], None] | None = None
 
 
 @dataclass
@@ -148,9 +162,11 @@ class OpenAICompatibleProvider:
         return {"provider": provider, "reasoning": reasoning}
 
     def _check_identity(self, model: Any, served_by: Any) -> str | None:
-        """Why this reply cannot be attributed to the configured model and pinned provider."""
+        """Why this reply cannot be attributed to the configured model and pinned provider. An
+        absent provider field passes here and is recorded as `unknown` by seed_chain.identity
+        (never as verified); the primary-run policy then refuses it."""
         if isinstance(model, str) and model:
-            if not model_matches(self.cfg.model, model):
+            if not model_matches(self.cfg.model, model, ollama=is_ollama(self.cfg)):
                 return f"requested model {self.cfg.model!r} but the reply names {model[:100]!r}"
         elif self.cfg.is_openrouter:  # OpenRouter always names the model: absence is a fault
             return "the reply did not name the model that produced it"
@@ -188,11 +204,18 @@ class OpenAICompatibleProvider:
         billed = {"prompt": 0, "completion": 0, "cost": 0.0, "usage_ok": True, "cost_ok": True}
         for attempt in range(self.max_retries + 1):
             wait: float | None = None
+            if req.before_send:
+                try:
+                    req.before_send()
+                except BudgetExceeded as e:  # cap reached: this attempt is never sent
+                    e.attempts, e.completion = attempt, _billed_completion(billed, attempt, routing)
+                    raise
             try:
                 r = await self._client.post(url, json=body, headers=headers)
             except httpx.HTTPError as e:
                 last = type(e).__name__
-                billed["cost_ok"] = False  # a timed-out request may still have been billed
+                # a failed request may still have been billed: its usage is unknown, never 0
+                billed["cost_ok"] = billed["usage_ok"] = False
             except Exception as e:  # e.g. InvalidURL, UnicodeError: the message may hold key/URL
                 raise ProviderError(
                     f"{req.name}: provider call failed ({type(e).__name__})", attempts=attempt + 1
@@ -219,6 +242,8 @@ class OpenAICompatibleProvider:
                 else:
                     reason = HTTP_REASONS.get(r.status_code)
                     last = f"HTTP {r.status_code}" + (f": {reason}" if reason else "")
+                    # billing of a non-200 reply is not established (needs live validation)
+                    billed["cost_ok"] = billed["usage_ok"] = False
                     if r.status_code == 429:
                         wait = _retry_after(r)
                 if (
@@ -303,16 +328,47 @@ def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
-_SNAPSHOT = re.compile(r"-(\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{2})")
+_SNAPSHOT = re.compile(r"-(?:(\d{4})(\d{2})(\d{2})|(\d{4})-(\d{2})-(\d{2})|(\d{2})-(\d{2}))")
 
 
-def model_matches(requested: str, returned: str) -> bool:
-    """Exact id, or the same id plus only a dated snapshot suffix (OpenRouter reports permaslugs
-    such as qwen/qwen3-14b-04-28 or google/gemini-3.8-flash-20260902). Nothing else passes:
-    qwen/qwen3-8b, qwen/qwen3-14b-instruct and qwen/qwen3-14b:free are all mismatches."""
+def valid_snapshot_suffix(suffix: str) -> bool:
+    """`-YYYYMMDD`, `-YYYY-MM-DD` or `-MM-DD` naming a real calendar date (years 2000-2099;
+    `-MM-DD` is checked against a leap year so 02-29 passes). `-99-99` or `-20261345` fail."""
+    m = _SNAPSHOT.fullmatch(suffix)
+    if not m:
+        return False
+    g = [int(x) for x in m.groups() if x is not None]
+    y, mo, d = g if len(g) == 3 else (2000, *g)
+    if not 2000 <= y <= 2099:
+        return False
+    try:
+        date(y, mo, d)
+    except ValueError:
+        return False
+    return True
+
+
+def is_ollama(cfg: ModelConfig) -> bool:
+    """A local Ollama server (its default port), where model names are `name:tag`."""
+    return not cfg.is_openrouter and ":11434" in cfg.base_url
+
+
+def _ollama_name(name: str) -> str:
+    """Ollama's documented default: a name without a tag means `:latest`."""
+    return name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
+
+
+def model_matches(requested: str, returned: str, *, ollama: bool = False) -> bool:
+    """Exact id, or the same id plus only a valid dated snapshot suffix (OpenRouter reports
+    permaslugs such as qwen/qwen3-14b-04-28 or google/gemini-3.8-flash-20260902). Nothing else
+    passes: qwen/qwen3-8b, qwen/qwen3-14b-instruct, qwen/qwen3-14b:free and impossible dates are
+    mismatches. For Ollama only, `name` and `name:latest` are the same model (and no snapshot
+    suffix is accepted)."""
     if returned == requested:
         return True
-    return returned.startswith(requested) and bool(_SNAPSHOT.fullmatch(returned[len(requested) :]))
+    if ollama:
+        return _ollama_name(requested) == _ollama_name(returned)
+    return returned.startswith(requested) and valid_snapshot_suffix(returned[len(requested) :])
 
 
 def _billed_completion(
@@ -367,10 +423,16 @@ CallHook = Callable[[dict[str, Any]], None]
 
 
 class Runner:
-    """Renders runtime prompts, enforces the per-job call budget, validates JSON, tracks usage.
+    """Renders runtime prompts, enforces the per-job request-attempt budget, validates JSON,
+    tracks usage.
 
-    Every provider call leaves one record in `usage.call_log` (agent, attempt, outcome, latency,
-    tokens as reported). `on_call`, if given, sees each record as soon as the call is settled."""
+    `max_calls` caps outbound model HTTP request attempts: every transport retry and every JSON
+    re-ask is one more attempt, and none is sent once the cap is reached. `usage.calls` counts
+    logical calls, `usage.provider_request_attempts` the attempts actually sent. Every logical
+    call leaves one record in `usage.call_log`; `on_call`, if given, sees each record as soon
+    as it is settled. `guard` (evaluation only, see seed_chain.identity) records each reply's
+    provider/model identity and, under the primary-run policy, stops the job on the first reply
+    it cannot verify."""
 
     def __init__(
         self,
@@ -380,14 +442,26 @@ class Runner:
         max_retries: int = 2,
         concurrency: int = 4,
         on_call: CallHook | None = None,
+        guard: Any = None,
     ) -> None:
         self._sem = asyncio.Semaphore(max(1, concurrency))
         self.provider = provider
         self.cfg = cfg
-        self.max_calls = max_calls
+        self.max_calls = max_calls  # request attempts, not logical calls
         self.max_retries = max_retries
         self.usage = Usage()
         self.on_call = on_call
+        self.guard = guard
+        self.halted: str | None = None  # set once an identity check has stopped the job
+
+    def attempts_left(self) -> int:
+        return max(0, self.max_calls - self.usage.provider_request_attempts)
+
+    def _check_guard(self, rec: dict[str, Any]) -> str | None:
+        why = self.guard.check(self.cfg, rec) if self.guard is not None else None
+        if why:
+            self.halted = why
+        return why
 
     def _settle(self, rec: dict[str, Any], outcome: str, error: str | None = None) -> None:
         rec["outcome"], rec["error"] = outcome, error
@@ -406,8 +480,21 @@ class Runner:
         attempt: int = 1,
         seed: int | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        if self.usage.calls >= self.max_calls:
-            raise BudgetExceeded(f"call budget of {self.max_calls} exhausted")
+        if self.halted:
+            raise IdentityUnverified(f"job stopped: {self.halted}")
+        if self.usage.provider_request_attempts >= self.max_calls:
+            raise BudgetExceeded(f"request-attempt budget of {self.max_calls} exhausted")
+        sent = 0
+
+        def before_send() -> None:  # check and count are atomic: there is no await between them
+            nonlocal sent
+            if self.usage.provider_request_attempts >= self.max_calls:
+                raise BudgetExceeded(
+                    f"request-attempt budget of {self.max_calls} exhausted during {name}"
+                )
+            self.usage.provider_request_attempts += 1
+            sent += 1
+
         p = load_prompt(name)
         req = LLMRequest(
             name=name,
@@ -418,6 +505,7 @@ class Runner:
             json_mode=json_mode,
             variables=variables,
             seed=seed,
+            before_send=before_send,
         )
         self.usage.calls += 1
         self.usage.by_agent[name] = self.usage.by_agent.get(name, 0) + 1
@@ -428,19 +516,32 @@ class Runner:
             t0 = time.perf_counter()  # provider time only, not the wait for a concurrency slot
             try:
                 c = await self.provider.complete(req)
-            except ProviderError as e:
+            except (ProviderError, BudgetExceeded) as e:
+                capped = isinstance(e, BudgetExceeded)
+                if not sent and not capped:
+                    self.usage.provider_request_attempts += 1  # a provider without the hook
                 rec["latency_s"] = round(time.perf_counter() - t0, 3)
                 rec["failure"] = e.kind
                 if e.completion is not None:  # a rejected reply: record what it reported and cost
                     self._record(rec, e.completion)
                 else:
+                    if sent or not capped:  # a request went out and reported nothing: unknown
+                        self.usage.calls_without_usage += 1
                     rec.update(prompt_tokens=None, completion_tokens=None, total_tokens=None,
                                cost_reported=None)  # fmt: skip
                 rec["transport_attempts"] = e.attempts
-                self._settle(rec, "provider_error", str(e))
+                rec["request_attempts"] = sent if (sent or capped) else 1
+                self._check_guard(rec)  # recorded; a failed call never verifies anything
+                self._settle(rec, "budget_exhausted" if capped else "provider_error", str(e))
                 raise
+            if not sent:
+                self.usage.provider_request_attempts += 1  # a provider without the hook
             rec["latency_s"] = round(time.perf_counter() - t0, 3)
         self._record(rec, c)
+        rec["request_attempts"] = sent or 1
+        if why := self._check_guard(rec):
+            self._settle(rec, "identity_unverified", why)
+            raise IdentityUnverified(f"{name}: {why}")
         log.debug("call %s ok (%d+%d tokens)", name, c.prompt_tokens, c.completion_tokens)
         return c.text, rec
 
@@ -474,11 +575,15 @@ class Runner:
         self._settle(rec, "ok")
         return text.strip()
 
-    async def json(self, name: str, variables: dict[str, str], model: type[M]) -> M:
-        """Call and validate; on invalid output re-ask with the error, at most max_retries times."""
+    async def json(
+        self, name: str, variables: dict[str, str], model: type[M], max_attempts: int | None = None
+    ) -> M:
+        """Call and validate; on invalid output re-ask with the error. At most `max_attempts`
+        logical calls (default max_retries + 1); every re-ask is another request attempt."""
         extra = ""
         error = ""
-        for attempt in range(1, self.max_retries + 2):
+        tries = self.max_retries + 1 if max_attempts is None else max(1, max_attempts)
+        for attempt in range(1, tries + 1):
             raw, rec = await self._call(name, variables, True, extra=extra, attempt=attempt)
             try:
                 out = model.model_validate(extract_json(raw))
@@ -493,8 +598,7 @@ class Runner:
             self._settle(rec, "ok")
             return out
         raise ProviderError(
-            f"{name}: invalid JSON after {self.max_retries + 1} attempts ({error})",
-            attempts=self.max_retries + 1,
+            f"{name}: invalid JSON after {tries} attempts ({error})", attempts=tries
         )
 
     def cost_usd(self) -> float | None:

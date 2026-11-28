@@ -119,7 +119,10 @@ def check(production: bool = False, require_search: bool = False) -> Report:
         "  evaluation: closed-book, allowed" if s.search == "none" else
         "  evaluation: seed-chain-eval REFUSES to run (the baseline has no search; not like for like)"
     )  # fmt: skip
-    rep.lines.append(f"Budget: SEED_MAX_CALLS_PER_JOB={s.max_calls_per_job} (hard maximum 120)")
+    rep.lines.append(
+        f"Budget: SEED_MAX_CALLS_PER_JOB={s.max_calls_per_job} model request attempts per job "
+        "(retries included; hard maximum 120; not a spending limit)"
+    )
     if s.search not in ("none", "searxng", "tavily"):
         rep.errors.append(f"SEED_SEARCH must be none, searxng or tavily, not {s.search!r}")
     elif s.search == "tavily" and not s.search_api_key.get_secret_value():

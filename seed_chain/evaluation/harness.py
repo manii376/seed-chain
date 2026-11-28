@@ -1,9 +1,12 @@
-"""Three-arm evaluation harness: standard baseline (A), Seed Chain team (B) and an
-equal-budget single-model comparator (C), with optional team ablation arms.
+"""Three-arm evaluation harness: standard baseline (A), Seed Chain team (B) and a
+token-budget-matched single-model baseline (C), with optional team ablation arms.
 
-Every pair is judged blind in both answer orders. Team fallbacks to the baseline are never
-counted as team answers. Every number written is computed from the runs made here. Mock runs
-are flagged and are not evidence of quality. The protocol is in docs/EVALUATION_PROTOCOL.md.
+Every pair is judged blind in both answer orders, under neutral labels "Answer 1"/"Answer 2".
+Team fallbacks to the baseline are never counted as team answers. Every preregistered item keeps
+an outcome for every arm, and every rate states its numerator and denominator. Every number
+written is computed from the runs made here. Mock runs are flagged and are not evidence of
+quality. Development runs are never preregistered primary experiments. The protocol is in
+docs/EVALUATION_PROTOCOL.md.
 """
 
 from __future__ import annotations
@@ -18,13 +21,14 @@ import re
 import subprocess  # noqa: S404 - only `git rev-parse HEAD`
 import sys
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import mean
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from seed_chain import answer_format
+from seed_chain import answer_format, identity
 from seed_chain.config import (
     ModelConfig,
     Settings,
@@ -34,7 +38,7 @@ from seed_chain.config import (
     model_from_env,
 )
 from seed_chain.contracts import LeakReport
-from seed_chain.evaluation import equal_budget
+from seed_chain.evaluation import equal_budget, prereg
 from seed_chain.models import PairwiseVerdict
 from seed_chain.pipeline import ABLATIONS, Pipeline
 from seed_chain.prompts import PROMPT_DIR, PROMPT_NAMES, load_prompt, wrap_data
@@ -45,8 +49,28 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_PROMPTS = ROOT / "benchmarks" / "prompts.jsonl"
 BASELINE = "baseline"  # arm A
 TEAM = "team"  # arm B
-EQUAL = "equal_budget"  # arm C
-PROTOCOL_VERSION = "three-arm-double-order-v1"
+EQUAL = "equal_budget"  # arm C: the token-budget-matched baseline (key kept for old results)
+CORE = (BASELINE, TEAM, EQUAL)
+LABELS = {BASELINE: "A: standard baseline", TEAM: "B: Seed Chain team",
+          EQUAL: f"C: {equal_budget.LABEL}"}  # fmt: skip
+PROTOCOL_VERSION = "three-arm-double-order-v2"
+DEVELOPMENT, PRIMARY = identity.DEVELOPMENT, identity.PRIMARY
+# Versions of every result-affecting calculation: recorded and checked on resume.
+VERSIONS = {
+    "pairwise_aggregation": "pairwise-all-items-v1",
+    "common_items_aggregation": "common-items-v1",
+    "completion_grade": "completion-grade-v1",
+    "judge_labels": "neutral-answer-1-2-v1",
+    "position_disagreement": "disagreement-explicit-denominator-v1",
+    "answer_format": answer_format.VERSION,
+    "answer_join": answer_format.JOIN_VERSION,
+    "token_matching": equal_budget.MATCHING_CALCULATION,
+    "selector_reservation": equal_budget.CONTROLLER_VERSION,
+    "identity_policy": identity.POLICY_VERSION,
+    "request_attempt_accounting": "provider-request-attempts-v1",
+}
+# Stage statuses of a clean team run; anything else in a completed run is degradation.
+CLEAN_STAGE_STATUSES = {"completed", "skipped"}
 CALL_SAVE_INTERVAL_S = 1.0  # min gap between per-call checkpoint writes (arm-level writes: always)
 USAGE_NOTES = (
     "Token counts are as reported by the provider (null where it reported none; sums are then "
@@ -133,21 +157,42 @@ def team_metrics(result: dict[str, Any]) -> dict[str, Any]:
         "fallback_reason": (result.get("fallback") or {}).get("reason"),
         "open_gaps": len(result.get("open_gaps", [])),
         "stage_status": {k: v.get("status") for k, v in stages.items()},
-        "degraded_stages": [
-            k for k, v in stages.items() if v.get("status") in ("failed", "partial", "incomplete")
-        ],
+        **completion_grade(stages),
     }
 
 
-def order_pair(rng: random.Random, baseline_arm: str, team_arm: str) -> dict[str, str]:
-    """Randomise which arm is shown as answer A. Returns {"A": arm, "B": arm}."""
+def completion_grade(stages: dict[str, Any]) -> dict[str, Any]:
+    """clean: every stage completed (or skipped by design, e.g. an ablation); degraded: any
+    stage failed, partial, incomplete or never executed, even though an answer was returned."""
+    bad = {k: v for k, v in stages.items() if v.get("status") not in CLEAN_STAGE_STATUSES}
+    return {
+        "completion_grade": "degraded" if bad else "clean",
+        "degraded_stages": list(bad),
+        "degraded_stage_count": len(bad),
+        "degradation_reasons": [
+            f"{k}: {v.get('status')}"
+            + (
+                f" ({str(v.get('error') or v.get('reason'))[:200]})"
+                if v.get("error") or v.get("reason")
+                else ""
+            )
+            for k, v in bad.items()
+        ],  # fmt: skip
+    }
+
+
+POSITIONS = ("1", "2")  # judge-visible labels; A, B and C already name the experiment arms
+
+
+def order_pair(rng: random.Random, first_arm: str, second_arm: str) -> dict[str, str]:
+    """Randomise which arm is shown as "Answer 1". Returns {"1": arm, "2": arm}."""
     if rng.random() < 0.5:
-        return {"A": baseline_arm, "B": team_arm}
-    return {"A": team_arm, "B": baseline_arm}
+        return {"1": first_arm, "2": second_arm}
+    return {"1": second_arm, "2": first_arm}
 
 
 def map_winner(winner: str, positions: dict[str, str]) -> str:
-    """Map a judge verdict ("A"/"B"/"tie") back to the arm name (or "tie")."""
+    """Map a judge verdict ("1"/"2"/"tie") back to the arm name (or "tie")."""
     return "tie" if winner == "tie" else positions[winner]
 
 
@@ -357,11 +402,25 @@ def resume_from(
         raise SystemExit(f"resume: checkpoint {path} is malformed; start a fresh run") from e
     if [r["id"] for r in rows] != [i["id"] for i in items][: len(rows)]:
         raise SystemExit("resume: completed items are not a prefix of this run's items")
+    # attempts already sent by work this run discards (failed partial arms, the arm that was
+    # running): not reused, but spent, so they stay in the accounting
+    running = (pm.get("progress") or {}).get("running_arm") or {}
+    dropped = [a for a in ((partial or {}).get("arms") or {}).values() if a.get("error")]
+    metadata["resume_carryover"] = {
+        "from": str(path),
+        "discarded_provider_request_attempts": (
+            sum(a.get("provider_request_attempts") or 0 for a in dropped)
+            + sum(c.get("request_attempts") or 0 for c in running.get("calls", []))
+        ),
+        "discarded_arms": [a["arm"] for a in dropped] + ([running["arm"]] if running else []),
+        "prior_carryover": pm.get("resume_carryover"),
+    }
     return rows, partial
 
 
 RESUME_KEYS = ("seed", "prompts_file", "mock", "arms", "judge", "search", "git_commit", "protocol",
-               "equal_budget", "prompt_versions", "benchmark", "workload")  # fmt: skip
+               "equal_budget", "prompt_versions", "benchmark", "workload", "run_mode", "versions",
+               "identity_policy", "preregistration")  # fmt: skip
 
 
 def _arm_ok(arm: Any, name: str) -> bool:
@@ -386,18 +445,27 @@ def _row_ok(row: Any, names: list[str]) -> bool:
 
 
 class Arm:
-    def __init__(self, name: str, cfg: ModelConfig, settings: Settings, ablations: set[str]):
+    def __init__(
+        self,
+        name: str,
+        cfg: ModelConfig,
+        settings: Settings,
+        ablations: set[str],
+        guard: identity.IdentityGuard | None = None,
+        selector_attempts: int = equal_budget.SELECTOR_MAX_ATTEMPTS,
+    ):
         self.name = name
         self.cfg = cfg
         self.settings = settings.model_copy(update={"model": cfg})
         self.ablations = ablations
         self.provider: Provider = make_provider(cfg, settings.max_retries)
+        self.guard = guard or identity.IdentityGuard()  # shared by A/B/C; the judge has its own
+        self.selector_attempts = selector_attempts
 
     def runner(self, on_call: CallHook | None = None) -> Runner:  # fresh per item: per-run usage
         s = self.settings
-        return Runner(
-            self.provider, self.cfg, s.max_calls_per_job, s.max_retries, s.concurrency, on_call
-        )
+        return Runner(self.provider, self.cfg, s.max_calls_per_job, s.max_retries, s.concurrency,
+                      on_call, guard=self.guard)  # fmt: skip
 
 
 async def judge_unsupported(
@@ -427,8 +495,10 @@ async def judge_unsupported(
     except Exception as e:  # noqa: BLE001 - a failed judge is recorded, never fatal
         out.update(status="failed", unsupported=None, error=f"{type(e).__name__}: {e}")
         out["attempts"] = r.usage.calls
+        out["provider_request_attempts"] = r.usage.provider_request_attempts
         return out, judge_report(r)
     out["attempts"] = r.usage.calls
+    out["provider_request_attempts"] = r.usage.provider_request_attempts
     by_idx = {x.index: x for x in rep.results}
     bad = [
         {"index": i, "sentence": s, "reason": by_idx[i].reason}
@@ -454,7 +524,10 @@ def usage_row(result: dict[str, Any]) -> dict[str, Any]:
     complete = not u.get("calls_without_usage")
     return {
         "latency_s": result["latency_s"],
-        "model_calls": u["calls"],
+        "model_calls": u["calls"],  # logical calls (kept under its old name)
+        "logical_calls": u["calls"],
+        # outbound model HTTP attempts (retries and re-asks included): what the job cap counts
+        "provider_request_attempts": u.get("provider_request_attempts"),
         "prompt_tokens": u["prompt_tokens"],
         "completion_tokens": u["completion_tokens"],
         "total_tokens": u["prompt_tokens"] + u["completion_tokens"],
@@ -512,6 +585,9 @@ def judgeable(row: dict[str, Any]) -> str | None:
     """Why this arm's answer must not be judged (None: it may be judged)."""
     if row.get("error"):
         return "arm failed"
+    status = (row.get("identity") or {}).get("status")
+    if row.get("identity_required") and status not in identity.ACCEPTABLE:
+        return f"provider/model identity {status}"
     if row.get("outcome") not in (None, "completed"):
         return f"team {row['outcome']}: not a genuine team answer"
     if not (row.get("judge_text") or row.get("answer")):
@@ -530,6 +606,31 @@ async def run_arm(
 ) -> dict[str, Any]:
     """One arm on one item. `context` carries what arm C needs and nothing else: the team's
     token total (its budget) and arm A's (a size estimate for one candidate)."""
+    row = await _generate(arm, item, search, on_call=on_call, context=context)
+    row["identity"] = identity.arm_identity(row.get("call_log") or [])
+    row["identity_required"] = arm.guard.policy == PRIMARY
+    if "completion_grade" not in row:  # A and C: one generation stage, clean when it answered
+        done = not row.get("error") and row.get("outcome", "completed") == "completed"
+        row.update(completion_grade({}) if done else  # no completion: no grade
+                   {"completion_grade": None, "degraded_stages": [], "degraded_stage_count": 0,
+                    "degradation_reasons": []})  # fmt: skip
+    if why := judgeable(row):
+        row["unsupported"] = _not_run(why)
+        return row
+    row["unsupported"], row["judge_usage"] = await judge_unsupported(
+        judge, item, answer_format.sentences(row["judge_text"]), on_call
+    )
+    return row
+
+
+async def _generate(
+    arm: Arm,
+    item: dict[str, Any],
+    search: SearchTool,
+    *,
+    on_call: CallHook | None = None,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     row: dict[str, Any] = {"arm": arm.name, "model": arm.cfg.model, "error": None}
     runner = arm.runner(on_call)
     p = Pipeline(runner, arm.settings, search, ablations=arm.ablations)
@@ -547,10 +648,13 @@ async def run_arm(
         elif arm.name == EQUAL:
             target = (context or {}).get("target_tokens")
             if not target:
-                raise ProviderError("equal-budget arm not run: the team's token usage is unknown")
+                raise ProviderError(
+                    "token-budget-matched arm not run: the team's token usage is unknown"
+                )
             out = await equal_budget.run_equal_budget(
-                runner, item["prompt"], target, (context or {}).get("prior_tokens"), arm.cfg.seed
-            )
+                runner, item["prompt"], target, (context or {}).get("prior_tokens"), arm.cfg.seed,
+                selector_attempts=arm.selector_attempts,
+            )  # fmt: skip
             res = {"usage": p.usage_report(), "latency_s": round(time.perf_counter() - t0, 3)}
             text = out["answer"]
             row["judge_text"], row["format_conformed"] = answer_format.normalise(text)
@@ -588,12 +692,9 @@ async def run_arm(
         row["outcome"] = team_outcome(row, res)
         if res is not None and res.get("fallback"):
             row["fallback"] = res["fallback"]
-    if why := judgeable(row):
-        row["unsupported"] = _not_run(why)
-        return row
-    row["unsupported"], row["judge_usage"] = await judge_unsupported(
-        judge, item, answer_format.sentences(row["judge_text"]), on_call
-    )
+        if row["outcome"] == "completed":  # an answer, but possibly with failed stages
+            row.update({k: row["team"][k] for k in ("completion_grade", "degraded_stages",
+                                                    "degraded_stage_count", "degradation_reasons")})  # fmt: skip
     return row
 
 
@@ -607,10 +708,11 @@ async def pairwise(
     positions: dict[str, str] | None = None,
     on_call: CallHook | None = None,
 ) -> dict[str, Any]:
-    """ONE blind judgment of two answers. The judge sees neutral labels A/B, the request, the
-    reference notes and the shared-format texts: no arm name, model or trace. The verdict is
-    mapped back to arms only after it is returned. status: completed | failed (no winner:
-    never a tie) | not_run (an arm cannot be judged)."""
+    """ONE blind judgment of two answers. The judge sees the neutral labels "Answer 1" and
+    "Answer 2", the request, the reference notes and the shared-format texts: no arm name,
+    model or trace. The verdict is mapped back to arms only after it is returned (the mapping
+    is stored, never sent). status: completed | failed (no winner: never a tie) | not_run (an
+    arm cannot be judged)."""
     pos = positions or order_pair(rng, x["arm"], y["arm"])  # type: ignore[arg-type]
     out: dict[str, Any] = {"positions": pos}
     if (why := judgeable(x)) or (why := judgeable(y)):
@@ -626,14 +728,15 @@ async def pairwise(
             "pairwise_judge",
             {
                 "prompt": wrap_data(item["prompt"]),
-                "answer_a": wrap_data(texts[pos["A"]]),
-                "answer_b": wrap_data(texts[pos["B"]]),
+                "answer_1": wrap_data(texts[pos["1"]]),
+                "answer_2": wrap_data(texts[pos["2"]]),
                 "reference": wrap_data(item.get("reference", "")),
             },
             PairwiseVerdict,
         )
     except Exception as e:  # noqa: BLE001
         out.update(status="failed", error=f"{type(e).__name__}: {e}", attempts=r.usage.calls,
+                   provider_request_attempts=r.usage.provider_request_attempts,
                    judge_usage=judge_report(r))  # fmt: skip
         return out
     out.update(
@@ -643,6 +746,7 @@ async def pairwise(
         winner_arm=map_winner(v.winner, pos),
         reason=v.reason,
         attempts=r.usage.calls,
+        provider_request_attempts=r.usage.provider_request_attempts,
         judge_usage=judge_report(r),
     )
     return out
@@ -672,7 +776,7 @@ async def compare(
 ) -> dict[str, Any]:
     """Both orders of one pair: a random first order, then the reverse."""
     first = order_pair(rng, x, y)  # drawn even when not judged: keeps the RNG stream stable
-    second = {"A": first["B"], "B": first["A"]}
+    second = {"1": first["2"], "2": first["1"]}
     judgments = [await pairwise(judge, item, rows[x], rows[y], positions=p, on_call=on_call)
                  for p in (first, second)]  # fmt: skip
     outcome = classify(x, y, judgments)
@@ -707,13 +811,26 @@ def _judgment_status(u: Any) -> str:
     return u.get("status") or ("failed" if "error" in u else "completed")
 
 
+def rate(numerator: int, denominator: int) -> dict[str, Any]:
+    """A rate that always carries its numerator and denominator (value None when 0/0)."""
+    return {"value": round(numerator / denominator, 4) if denominator else None,
+            "numerator": numerator, "denominator": denominator}  # fmt: skip
+
+
 def pair_stats(comps: list[dict[str, Any]], me: str) -> dict[str, Any]:
-    """Outcomes of `me` against one opponent. Each pair counts once (its two orders together)."""
+    """Outcomes of `me` against one opponent. Each pair counts once (its two orders together).
+    The position-disagreement rate is over judged pairs only (stable + position-sensitive);
+    unjudged and not-run pairs are excluded and counted, never read as agreement."""
     o = [c["outcome"] for c in comps]
     mine = [c for c in comps if c["outcome"] in ("stable_x", "stable_y")]
     wins = sum(c["winner_arm"] == me for c in mine)
     stable = len(mine) + o.count("stable_tie")
     split = o.count("position_sensitive")
+    reasons = Counter(
+        next((j.get("error") or j["status"] for j in c["judgments"] if j["status"] != "completed"),
+             c["outcome"])
+        for c in comps if c["outcome"] in ("unjudged", "not_run")
+    )  # fmt: skip
     return {
         "comparisons": len(comps),
         "stable_wins": wins,
@@ -722,24 +839,174 @@ def pair_stats(comps: list[dict[str, Any]], me: str) -> dict[str, Any]:
         "position_sensitive": split,
         "unjudged": o.count("unjudged"),
         "not_run": o.count("not_run"),
+        "judged": stable + split,
+        "not_judged": o.count("unjudged") + o.count("not_run"),
+        "not_judged_reasons": dict(reasons),
         "order_reversal_disagreement_rate": (
             round(split / (stable + split), 4) if stable + split else None
         ),
+        "position_disagreement": {
+            **rate(split, stable + split),
+            "stable": stable,
+            "eligible_judged_pairs": stable + split,
+            "excluded": {"unjudged": o.count("unjudged"), "not_run": o.count("not_run")},
+            "note": "denominator = judged pairs (stable + position-sensitive); unjudged and "
+            "not-run pairs are excluded",
+        },
     }
 
 
-def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any]:
-    """Unavailable measurements (failed arm, failed judge, missing token usage) are excluded
-    from means and totals and counted separately, never read as 0. Team quality is computed
-    over genuine team completions only; fallbacks and failures are reported as rates."""
+# ---------------------------------------------------------------- all-item accounting
+
+OUTCOMES = ("completed", "completed_degraded", "fallback", "failed", "interrupted", "not_run",
+            "unverified")  # fmt: skip
+
+
+def arm_outcome(a: dict[str, Any] | None, *, missing: str = "not_run") -> str:
+    """One outcome per arm per preregistered item. `missing`: why there is no record."""
+    if a is None:
+        return missing
+    if (
+        a.get("identity_required")
+        and (a.get("identity") or {}).get("status") not in identity.ACCEPTABLE
+    ):
+        return "unverified"  # primary runs only: never part of verified metrics
+    if a.get("error"):
+        return "failed"
+    o = a.get("outcome", "completed")
+    if o == "fallback":
+        return "fallback"
+    if o != "completed":
+        return "failed"  # team `incomplete`: no final answer and no fallback
+    return "completed_degraded" if a.get("completion_grade") == "degraded" else "completed"
+
+
+def item_records(
+    rows: list[dict[str, Any]], item_ids: list[str], partial: dict[str, Any] | None
+) -> list[tuple[str, dict[str, Any] | None, str]]:
+    """(id, finished row or the interrupted item's partial record or None, missing-arm outcome)
+    for every preregistered item, in order."""
+    done = {r["id"]: r for r in rows}
+    out = []
+    for i in item_ids:
+        if i in done:
+            out.append((i, done[i], "not_run"))
+        elif partial and partial.get("id") == i:
+            out.append((i, {"id": i, "arms": partial.get("arms") or {}, "comparisons": []},
+                        "interrupted"))  # fmt: skip
+        else:
+            out.append((i, None, "not_run"))
+    return out
+
+
+def accounting(
+    rows: list[dict[str, Any]],
+    names: list[str],
+    item_ids: list[str],
+    partial: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Every preregistered item, every arm: an outcome, and rates with explicit denominators
+    (the preregistered item count). Nothing is dropped from this view."""
+    recs = item_records(rows, item_ids, partial)
+    per_item = [{"id": i, "arms": {n: arm_outcome((r or {}).get("arms", {}).get(n), missing=m)
+                                   for n in names}} for i, r, m in recs]  # fmt: skip
+    z = len(item_ids)
+    arms = {}
+    for n in names:
+        c = Counter(p["arms"][n] for p in per_item)
+        attempted = z - c["not_run"]
+        done = c["completed"] + c["completed_degraded"]
+        arms[n] = {
+            "label": LABELS.get(n, n),
+            "preregistered_items": z,
+            "items_attempted": attempted,
+            "outcomes": {k: c[k] for k in OUTCOMES},
+            "completion_rate": rate(done, z),
+            "clean_completion_rate": rate(c["completed"], z),
+            "degraded_completion_rate": rate(c["completed_degraded"], z),
+            "fallback_rate": rate(c["fallback"], z),
+            "failure_rate": rate(c["failed"], z),
+            "interrupted_rate": rate(c["interrupted"], z),
+            "not_run_rate": rate(c["not_run"], z),
+            "unverified_rate": rate(c["unverified"], z),
+        }
+    return {"preregistered_items": z, "arms": arms, "items": per_item,
+            "note": "denominator of every rate: all preregistered items of this run"}  # fmt: skip
+
+
+def _comparison(row: dict[str, Any] | None, x: str, y: str) -> dict[str, Any] | None:
+    return next((c for c in (row or {}).get("comparisons", []) if c["pair"] == [x, y]), None)
+
+
+def pairwise_report(
+    rows: list[dict[str, Any]],
+    names: list[str],
+    item_ids: list[str],
+    partial: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Per pair over ALL preregistered items (a missing comparison is `not_run`, with its
+    reason), and separately over the common items: those where every core arm produced a valid,
+    judgeable answer. The two views have different denominators and are never merged."""
+    recs = item_records(rows, item_ids, partial)
+    core = [n for n in CORE if n in names]
+
+    def stats(x: str, y: str, use: list[tuple[str, dict[str, Any] | None, str]]) -> dict[str, Any]:
+        comps = []
+        for _, r, missing in use:
+            c = _comparison(r, x, y)
+            comps.append(c or {"pair": [x, y], "outcome": "not_run", "winner_arm": None,
+                               "judgments": [{"status": "not_run", "error": f"item {missing}"}]})  # fmt: skip
+        s = pair_stats(comps, x)
+        s.update(items=len(use), wins={x: s["stable_wins"], y: s["stable_losses"]})
+        return s
+
+    common = [
+        (i, r, m) for i, r, m in recs
+        if r is not None and r.get("comparisons")
+        and all(n in r["arms"] and judgeable(r["arms"][n]) is None for n in core)
+    ]  # fmt: skip
+    out: dict[str, Any] = {"preregistered_items": len(item_ids), "all_items": {},
+                           "common_items": {"items": len(common), "ids": [i for i, _, _ in common],
+                                            "arms_required": core, "pairs": {}}}  # fmt: skip
+    for x, y in pairs_for(names):
+        key = f"{x}_vs_{y}"
+        out["all_items"][key] = stats(x, y, recs)
+        if x in core and y in core:
+            out["common_items"]["pairs"][key] = stats(x, y, common)
+    out["note"] = (
+        "all_items: every preregistered item (not judged items counted, with "
+        "reasons; never ties or losses). common_items: only items where every core "
+        "arm produced a valid, judgeable answer. Denominators differ by design."
+    )
+    return out
+
+
+def coverage(measured: int, ok: int, z: int) -> str:
+    return f"over {measured} of {z} preregistered items ({ok} with a genuine completed answer)"
+
+
+def _unsupported(arms: list[dict[str, Any]]) -> dict[str, Any]:
+    measured = [a["unsupported"] for a in arms
+                if _judgment_status(a.get("unsupported")) in ("completed", "partial")]  # fmt: skip
+    return {"items": len(arms), "measured_items": len(measured),
+            "mean_unsupported_rate": _mean([u.get("unsupported_rate") for u in measured])}  # fmt: skip
+
+
+def summarise(
+    rows: list[dict[str, Any]], arm_names: list[str], preregistered: int | None = None
+) -> dict[str, Any]:
+    """Quality and cost over the items each arm completed. Unavailable measurements (failed
+    arm, failed judge, missing token usage) are excluded from means and totals and counted
+    separately, never read as 0. Team quality is computed over genuine team completions only;
+    every quality figure carries its coverage of the preregistered items, and clean and
+    degraded completions are also reported apart. Operational reliability is in `accounting`."""
     arms: dict[str, Any] = {}
     comps = [c for r in rows for c in r.get("comparisons", [])]
+    z = len(rows) if preregistered is None else preregistered
     for name in arm_names:
         every = [r["arms"][name] for r in rows]
         failed_arms = [a for a in every if a.get("error")]
-        ok = [
-            a for a in every if not a.get("error") and a.get("outcome", "completed") == "completed"
-        ]
+        ok = [a for a in every if arm_outcome(a) in ("completed", "completed_degraded")]
         ran = [a for a in every if not a.get("error")]  # genuine or fallback: calls were made
         tok = [a for a in ok if a.get("tokens_complete", True)]
         unc = [a["uncertainty_handled_heuristic"] for a in ok]
@@ -805,6 +1072,28 @@ def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any
                 sum(u.get("judged", u.get("sentences", 0)) for u in measured) if measured else None
             ),
             "uncertainty_handled_heuristic": f"{sum(unc)}/{len(unc)}" if unc else None,
+            "total_provider_request_attempts": sum(
+                a.get("provider_request_attempts") or 0 for a in every
+            ),  # every arm run, failed ones included: these requests were sent
+            "total_logical_calls": sum(
+                a.get("logical_calls", a.get("model_calls", 0)) or 0 for a in every
+            ),  # fmt: skip
+        }
+        mur = s["mean_unsupported_rate"]
+        s["quality_coverage"] = {
+            "unsupported_claim_rate": (
+                f"Unsupported-claim rate: {'n/a' if mur is None else mur} "
+                + coverage(len(measured), len(ok), z)
+            ),
+            "measured_items": len(measured),
+            "completed_items": len(ok),
+            "preregistered_items": z,
+            "note": "quality over completed answers only; never the arm's overall performance "
+            "(see accounting for completion, fallback and failure rates)",
+        }
+        s["by_completion_grade"] = {
+            "clean": _unsupported([a for a in ok if a.get("completion_grade") != "degraded"]),
+            "degraded": _unsupported([a for a in ok if a.get("completion_grade") == "degraded"]),
         }
         if name not in (BASELINE, EQUAL):
             outcomes = [
@@ -812,6 +1101,9 @@ def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any
             ]
             s["outcomes"] = {
                 k: outcomes.count(k) for k in ("completed", "fallback", "failed", "incomplete")
+            }
+            s["completion_grades"] = {
+                g: sum(a.get("completion_grade") == g for a in ok) for g in ("clean", "degraded")
             }
             s["fallback_rate"] = (
                 round(outcomes.count("fallback") / len(every), 4) if every else None
@@ -837,6 +1129,7 @@ def summarise(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, Any
         if name == EQUAL:
             b = [a.get("budget") or {} for a in every]
             s["budget"] = {
+                "label": equal_budget.LABEL,
                 "matched": sum(bool(x.get("budget_matched")) for x in b),
                 "unmatched": sum(not x.get("budget_matched") for x in b),
                 "mean_abs_deviation_pct": _mean([abs(x["deviation_pct"]) for x in b
@@ -867,9 +1160,23 @@ def disclosure(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, An
            for j in c["judgments"] if j.get("judge_usage")]
     )  # fmt: skip
     gen, jud = cost_total(arm_recs), cost_total(judge_recs)
+    judge_attempts = (
+        [a["unsupported"].get("provider_request_attempts") or 0 for r in rows
+         for a in r["arms"].values() if isinstance(a.get("unsupported"), dict)]
+        + [j.get("provider_request_attempts") or 0 for r in rows
+           for c in r.get("comparisons", []) for j in c["judgments"]]
+    )  # fmt: skip
     out: dict[str, Any] = {
-        "note": "The team and the equal-budget arm make many more model calls than the "
-        "single-call baseline; ratios below are generation calls only (judge calls excluded).",
+        "note": "The team and the token-budget-matched baseline make many more model calls than "
+        "the single-call baseline; ratios below are generation calls only (judge calls excluded).",
+        "request_attempts": {
+            "generation": sum(a.get("provider_request_attempts") or 0 for a in arm_recs),
+            "judge": sum(judge_attempts),
+            "note": "outbound model HTTP attempts (retries and JSON re-asks included). Each "
+            "generation job and each judgment has its own cap; judge tokens never count toward "
+            "arm C's budget. Search requests are not model requests and are not counted here. "
+            "These caps are not a spending limit: provider-side credit limits are still required.",
+        },
         "reported_cost": {
             "arms": gen,
             "judge": jud,
@@ -916,6 +1223,85 @@ def disclosure(rows: list[dict[str, Any]], arm_names: list[str]) -> dict[str, An
     return out
 
 
+def identity_report(
+    rows: list[dict[str, Any]],
+    names: list[str],
+    item_ids: list[str],
+    partial: dict[str, Any] | None,
+    mode: str,
+    snapshots: dict[str, str],
+    judge_snapshots: dict[str, str],
+) -> dict[str, Any]:
+    """Experiment-level provider/model identity. `provider_pinning_verified` is true only for a
+    primary run in which every application-model arm run was `verified`."""
+    runs = [(i, n, r["arms"][n]) for i, r, _ in item_records(rows, item_ids, partial)
+            if r for n in names if n in r["arms"]]  # fmt: skip
+    st = [(i, n, a.get("identity") or {"status": identity.UNKNOWN, "reasons": ["not recorded"]})
+          for i, n, a in runs]  # fmt: skip
+    judge_calls = [c for r in rows for a in r["arms"].values()
+                   for c in (a.get("judge_usage") or {}).get("call_log", [])] + [
+        c for r in rows for cmp in r.get("comparisons", []) for j in cmp["judgments"]
+        for c in (j.get("judge_usage") or {}).get("call_log", [])]  # fmt: skip
+    verified = any(x["status"] == identity.VERIFIED for _, _, x in st) and all(
+        x["status"] in identity.ACCEPTABLE for _, _, x in st
+    )  # a run where no call answered had nothing to verify
+    return {
+        "run_mode": mode,
+        "provider_pinning_verified": mode == PRIMARY and verified,
+        "note": "true only for a primary run where every application-model reply reported the "
+        "pinned provider and the experiment's model snapshot; a development run never claims "
+        "it. Quantization is requested but not reported by the provider (unverified).",
+        "arm_runs": len(st),
+        "arm_runs_by_status": dict(Counter(x["status"] for _, _, x in st)),
+        "not_verified": [
+            {"id": i, "arm": n, "status": x["status"], "reasons": x.get("reasons")}
+            for i, n, x in st
+            if x["status"] not in identity.ACCEPTABLE
+        ][:200],  # fmt: skip
+        "snapshot_drift": [{"id": i, "arm": n} for i, n, x in st if x.get("snapshot_drift")],
+        "model_snapshots": dict(snapshots),
+        "judge": {
+            "tracked_separately": True,
+            "model_snapshots": dict(judge_snapshots),
+            "calls_by_model_verification": dict(
+                Counter(
+                    (c.get("identity") or {}).get("model_verification", "not recorded")
+                    for c in judge_calls
+                )
+            ),  # fmt: skip
+        },
+    }
+
+
+class RunStopped(Exception):
+    """The primary-run policy stopped the experiment (the checkpoint says why)."""
+
+
+def _stop_if_unverified(mode: str, item_id: str, arm_row: dict[str, Any]) -> None:
+    """Primary runs: no further generation after an arm whose identity is not verified. The
+    item stays in the checkpoint as `unverified` and out of every verified metric."""
+    ident = arm_row.get("identity") or {}
+    if mode == PRIMARY and ident.get("status") not in identity.ACCEPTABLE:
+        raise RunStopped(
+            f"{item_id}/{arm_row.get('arm')}: provider/model identity {ident.get('status')} "
+            f"({'; '.join(ident.get('reasons') or [])[:300]}); primary run stopped"
+        )
+
+
+def application_cfg_problems(cfg: ModelConfig) -> list[str]:
+    """Why an application model configuration cannot be identity-verified in a primary run."""
+    out = []
+    if not cfg.is_openrouter:
+        out.append("not an OpenRouter endpoint (no provider routing to verify)")
+    if not cfg.provider_order:
+        out.append("no pinned provider (SEED_PROVIDER_ORDER)")
+    if not cfg.quantizations:
+        out.append("no quantization (SEED_QUANTIZATIONS)")
+    if cfg.allow_fallbacks:
+        out.append("provider fallbacks allowed")
+    return out
+
+
 async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
     settings = load_settings()
     if settings.search != "none":
@@ -957,14 +1343,29 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         if unknown:
             raise SystemExit(f"unknown ablations {sorted(unknown)}; valid: {sorted(ABLATIONS)}")
 
+    mode = args.mode
+    if mode == PRIMARY:  # refuse anything that could not be a preregistered, verified run
+        bad = [f for f, on in (("--provider mock / a mock arm", mock), ("--limit", args.limit),
+                               ("--ids", args.ids), ("--no-equal-budget", args.no_equal_budget))
+               if on]  # fmt: skip
+        if bad:
+            raise SystemExit(f"primary mode: not allowed with {', '.join(bad)}")
+        for role in ("team", "baseline"):
+            if problems := application_cfg_problems(cfgs[role]):
+                raise SystemExit(f"primary mode: {role} model cannot be identity-verified: "
+                                 + "; ".join(problems))  # fmt: skip
+
+    guard = identity.IdentityGuard(mode)  # one for arms A, B, C and the ablations
+    judge_guard = identity.IdentityGuard(DEVELOPMENT)  # judge identity: recorded separately
+    sel = args.selector_attempts
     arms = [
-        Arm(BASELINE, cfgs["baseline"], settings, set()),
-        Arm(TEAM, cfgs["team"], settings, set()),
+        Arm(BASELINE, cfgs["baseline"], settings, set(), guard),
+        Arm(TEAM, cfgs["team"], settings, set(), guard),
     ]
     if not args.no_equal_budget:  # arm C: the baseline's model and settings, the team's budget
-        arms.append(Arm(EQUAL, cfgs["baseline"], settings, set()))
-    arms += [Arm(f"{TEAM}-{a}", cfgs["team"], settings, {a}) for a in ablations]
-    judge = Arm("judge", cfgs["judge"], settings, set())
+        arms.append(Arm(EQUAL, cfgs["baseline"], settings, set(), guard, sel))
+    arms += [Arm(f"{TEAM}-{a}", cfgs["team"], settings, {a}, guard) for a in ablations]
+    judge = Arm("judge", cfgs["judge"], settings, set(), judge_guard)
     names = [a.name for a in arms]
 
     items = load_items(Path(args.prompts), args.ids.split(",") if args.ids else None, args.limit)
@@ -973,6 +1374,8 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
     metadata: dict[str, Any] = {
         "timestamp": None,
         "git_commit": git_commit(),
+        "run_mode": mode,
+        "preregistered": False,  # set True below only after every primary-mode check passed
         "seed": args.seed,
         "mock": mock,
         "prompts_file": str(args.prompts),
@@ -985,30 +1388,63 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
             "arms": {
                 BASELINE: "A: one direct answer (generalist_answer)",
                 TEAM: "B: full Seed Chain team",
-                EQUAL: "C: equal-budget self-consistency",
+                EQUAL: f"C: {equal_budget.LABEL} (self-consistency over own candidates; "
+                "matched on reported tokens, not on underlying compute)",
             },
             "pairs": [list(p) for p in pairs_for(names)],
-            "judging": "blind, neutral labels A/B, every pair judged in both orders; outcome "
-            "per pair: stable_x | stable_y | stable_tie | position_sensitive | unjudged | not_run",
+            "judging": "blind, neutral labels 'Answer 1'/'Answer 2' (never arm letters), every "
+            "pair judged in both orders; outcome per pair: stable_x | stable_y | stable_tie | "
+            "position_sensitive | unjudged | not_run",
             "team_fallback": "never judged or scored as a team answer; reported as fallback_rate",
+            "degraded_completion": "a completed answer with any stage not completed/skipped is "
+            "completion_grade=degraded; counted apart from clean completions",
+            "reporting": "every preregistered item keeps an outcome per arm; pairwise results "
+            "over all items and, separately, over common items (all core arms judgeable)",
             "judge_text": answer_format.VERSION,
         },  # fmt: skip
-        "equal_budget": equal_budget.manifest() if EQUAL in names else None,
+        "versions": VERSIONS,
+        "identity_policy": identity.manifest(mode),
+        "equal_budget": equal_budget.manifest(sel) if EQUAL in names else None,
         "prompt_versions": prompt_versions(),
         "benchmark": benchmark_manifest(Path(args.prompts), items),
         "workload": {
             "max_tasks": settings.max_tasks,
             "max_claims": settings.max_claims,
-            "max_calls_per_job": settings.max_calls_per_job,
+            "max_calls_per_job": settings.max_calls_per_job,  # = request attempts (old name)
+            "max_provider_request_attempts_per_job": settings.max_calls_per_job,
             "max_retries": settings.max_retries,
+            "retry_policy": f"up to {settings.max_retries} transport retries per logical call "
+            f"and up to {settings.max_retries} JSON re-asks; every HTTP attempt counts against "
+            f"the {settings.max_calls_per_job}-attempt cap, and none is sent after it",
             "max_revisions": settings.max_revisions,
             "communication_rounds": settings.communication_rounds,
             "first_pass_calls": first_pass_calls(settings.max_tasks, settings.max_claims),
         },  # fmt: skip
+        "preregistration": None,
         "heuristics": "key_point_coverage_heuristic and uncertainty_handled_heuristic are "
         "case-insensitive substring/regex heuristics, not judgments of correctness.",
         "token_notes": USAGE_NOTES,
     }
+    if args.print_run_settings:  # what a preregistration manifest's run_settings must equal
+        print(json.dumps(prereg.run_settings(metadata), indent=2, sort_keys=True))
+        raise SystemExit(0)
+    if mode == PRIMARY:
+        if not (args.manifest and args.benchmark_version):
+            raise SystemExit("primary mode requires --manifest and --benchmark-version")
+        metadata["preregistration"] = prereg.verify(
+            Path(args.manifest),
+            Path(args.prompts),
+            args.benchmark_version,
+            prereg.run_settings(metadata),
+            ROOT,
+        )  # fmt: skip  -- raises SystemExit with the reason on any failed check
+        metadata["preregistered"] = True
+    else:
+        metadata["note_development"] = (
+            "DEVELOPMENT RUN: not a preregistered primary experiment. Provider identity is "
+            "recorded but not enforced; results must not be reported as a verified, "
+            "provider-pinned or preregistered benchmark."
+        )
     if mock:
         metadata["note"] = (
             "MOCK RUN: at least one arm used the mock provider. Outputs are canned; "
@@ -1022,6 +1458,11 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
             for c in row["comparisons"]:
                 if order_pair(rng, *c["pair"]) != c["first_positions"]:
                     raise SystemExit("resume: judge order mismatch; start a fresh run")
+        reused = [a for r in rows for a in r["arms"].values()] + [
+            a for a in ((partial or {}).get("arms") or {}).values() if not a.get("error")
+        ]
+        guard.seed([c for a in reused for c in a.get("call_log", [])])  # same snapshot as before
+    item_ids = [i["id"] for i in items]
 
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     path = reserve_path(Path(args.out), ts)
@@ -1048,7 +1489,12 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         if stage is not None:
             prog["last_stage"] = stage
         prog.update(updated_at=now_iso(), completed_items=len(rows))
-        report["summary"] = summarise(rows, names)
+        part = prog.get("current_item")
+        report["accounting"] = accounting(rows, names, item_ids, part)
+        report["pairwise"] = pairwise_report(rows, names, item_ids, part)
+        report["identity"] = identity_report(rows, names, item_ids, part, mode,
+                                             guard.snapshots, judge_guard.snapshots)  # fmt: skip
+        report["summary"] = summarise(rows, names, len(item_ids))
         report["disclosure"] = disclosure(rows, names)
         try:
             write_atomic(path, report)
@@ -1085,6 +1531,7 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
             for a in arms:
                 if a.name in done and not done[a.name].get("error"):
                     res[a.name] = done[a.name]  # reused from the resumed checkpoint
+                    _stop_if_unverified(mode, item["id"], res[a.name])
                     continue
                 hook = track(item["id"], a.name)
                 ctx = None
@@ -1098,6 +1545,7 @@ async def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
                 res[a.name]["completed_at"] = now_iso()
                 metadata["progress"]["running_arm"] = None
                 save(f"{item['id']}:{a.name}")
+                _stop_if_unverified(mode, item["id"], res[a.name])
             comps = []
             for x, y in pairs_for(names):
                 hook = track(item["id"], f"pairwise:{x}:{y}")
@@ -1155,9 +1603,32 @@ def print_table(report: dict[str, Any], path: Path) -> None:
         lines.append("  ".join(f"{v:>18}" if i == 0 else f"{v:>8}" for i, v in enumerate(vals)))
     print("\n".join(lines))
     print(
-        "* heuristic.  vsA = stable wins/losses/ties and position-sensitive pairs against "
-        "the baseline, each pair judged in both orders."
+        "* heuristic.  Quality columns cover completed answers only (see coverage below). "
+        "vsA = stable wins/losses/ties and position-sensitive pairs against the baseline over "
+        "items both arms completed, each pair judged in both orders."
     )
+    md = report["metadata"]
+    print(f"run mode: {md.get('run_mode')}; preregistered: {md.get('preregistered')}; "
+          f"provider_pinning_verified: {report['identity']['provider_pinning_verified']}")  # fmt: skip
+    acc = report["accounting"]
+    for a in acc["arms"].values():
+        o, z = a["outcomes"], a["preregistered_items"]
+        print(f"items {a['label']}: {o['completed']} clean + {o['completed_degraded']} degraded "
+              f"completions, {o['fallback']} fallback, {o['failed']} failed, {o['interrupted']} "
+              f"interrupted, {o['unverified']} unverified, {o['not_run']} not run, of {z} "
+              "preregistered")  # fmt: skip
+    for name, s in report["summary"].items():
+        print(f"{name}: {s['quality_coverage']['unsupported_claim_rate']}")
+    for key, p in report["pairwise"]["all_items"].items():
+        x, y = key.split("_vs_")
+        d = p["position_disagreement"]
+        print(f"pairwise {key} (all {p['items']} items): {p['wins'][x]} {x} / {p['wins'][y]} {y} "
+              f"stable wins, {p['stable_ties']} ties, {p['position_sensitive']} position-sensitive,"
+              f" {p['unjudged']} unjudged, {p['not_run']} not run; position disagreement "
+              f"{d['numerator']}/{d['denominator']} judged pairs")  # fmt: skip
+    ci = report["pairwise"]["common_items"]
+    print(f"common items (every core arm judgeable): {ci['items']} of "
+          f"{report['pairwise']['preregistered_items']}")  # fmt: skip
     for name, s in report["summary"].items():
         j = s["unsupported_judge"]
         if j["failed"] or j["partial"] or j["not_run"]:
@@ -1175,8 +1646,8 @@ def print_table(report: dict[str, Any], path: Path) -> None:
             print(f"team {name}: fallback rate {s['fallback_rate']} (never judged as team answers)")
         if name == EQUAL and s.get("budget", {}).get("unmatched"):
             print(
-                f"equal_budget: {s['budget']['unmatched']} item(s) outside the "
-                f"{equal_budget.TOLERANCE:.0%} budget tolerance (not equal-budget comparisons)"
+                f"{equal_budget.LABEL}: {s['budget']['unmatched']} item(s) unmatched (outside "
+                f"the {equal_budget.TOLERANCE:.0%} token tolerance or with unknown usage)"
             )
     for name, d in report["disclosure"].items():
         if isinstance(d, dict) and "call_ratio_vs_baseline" in d:
@@ -1202,10 +1673,38 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--no-equal-budget",
         action="store_true",
-        help="skip arm C (development runs only; a primary run needs all three arms)",
+        help="skip arm C, the token-budget-matched baseline (development runs only; a primary "
+        "run needs all three arms)",
+    )
+    ap.add_argument(
+        "--mode",
+        choices=[DEVELOPMENT, PRIMARY],
+        default=DEVELOPMENT,
+        help="development (default): provider identity recorded, never enforced, never "
+        "reported as preregistered. primary: requires a committed preregistration manifest and "
+        "a verified provider/model for every application-model reply; stops on the first "
+        "unverified reply",
+    )
+    ap.add_argument("--manifest", help="primary mode: preregistration manifest (JSON, committed)")
+    ap.add_argument("--benchmark-version", help="primary mode: must equal the manifest's")
+    ap.add_argument(
+        "--selector-attempts",
+        type=int,
+        default=equal_budget.SELECTOR_MAX_ATTEMPTS,
+        choices=range(1, 4),
+        help="arm C: maximum logical selector calls (JSON re-asks + 1); all are reserved",
+    )
+    ap.add_argument(
+        "--print-run-settings",
+        action="store_true",
+        help="print the result-affecting settings a manifest's run_settings must equal; no calls",
     )
     args = ap.parse_args(argv)
-    report, path = asyncio.run(run(args))
+    try:
+        report, path = asyncio.run(run(args))
+    except RunStopped as e:
+        print(f"stopped: {e}", file=sys.stderr)
+        return 3
     print_table(report, path)
     return 0
 

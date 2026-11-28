@@ -255,6 +255,8 @@ class MockProvider:
         self.requests: list[LLMRequest] = []
 
     async def complete(self, req: LLMRequest) -> Completion:
+        if req.before_send:  # one outbound request per call: counted against the job cap
+            req.before_send()
         self.requests.append(req)
         out = self.handlers[req.name](req.variables)
         text = out if isinstance(out, str) else json.dumps(out)

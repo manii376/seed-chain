@@ -172,7 +172,7 @@ def first_pass_calls(max_tasks: int, max_claims: int) -> int:
     revision and no gap answering: planner, draft, extractor, writer, leak checker (5), up to
     three consistency checks (3), each task's specialist run and one re-run after
     communication (2 per task), and question writer, blind verifier and comparer per claim
-    (3 per claim). The per-job call budget must cover at least this; what it does not cover
+    (3 per claim). The per-job request-attempt budget must cover at least this; what it does not cover
     (revisions, gap answers, re-asks) ends in the disclosed baseline fallback."""
     return 8 + 2 * max_tasks + 3 * max_claims
 
@@ -225,7 +225,7 @@ def load_settings() -> Settings:
         raise ValueError(
             f"SEED_MAX_TASKS={s.max_tasks} and SEED_MAX_CLAIMS={s.max_claims} need {need} calls "
             f"for one verification pass, more than SEED_MAX_CALLS_PER_JOB={s.max_calls_per_job}; "
-            "lower the tasks or claims (the call budget cannot exceed 120)"
+            "lower the tasks or claims (the request-attempt budget cannot exceed 120)"
         )
     for field, key in {
         "db_path": "SEED_DB_PATH",

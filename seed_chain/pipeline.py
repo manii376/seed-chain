@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from seed_chain import arithmetic
+from seed_chain.answer_format import join_blocks
 from seed_chain.config import Settings
 from seed_chain.contracts import (
     BlindVerification,
@@ -416,8 +417,9 @@ class Pipeline:
             self.emit("fallback", reason=str(e))
             stage = next((k for k, v in st.stages.items() if v.get("status") == "running"), None)
             fallback = {"used": "baseline", "reason": str(e),
-                        "kind": "budget" if isinstance(e, BudgetExceeded) else "provider_error",
-                        "stage": stage, "calls_used": self.r.usage.calls}  # fmt: skip
+                        "kind": e.kind if isinstance(e, BudgetExceeded) else "provider_error",
+                        "stage": stage, "calls_used": self.r.usage.calls,
+                        "provider_request_attempts": self.r.usage.provider_request_attempts}  # fmt: skip
             return {
                 **base,
                 "status": "completed",
@@ -433,7 +435,11 @@ class Pipeline:
         return {
             **base,
             "status": "completed",
-            "outcome": {"team": "completed", "calls_used": self.r.usage.calls},
+            "outcome": {
+                "team": "completed",
+                "calls_used": self.r.usage.calls,
+                "provider_request_attempts": self.r.usage.provider_request_attempts,
+            },
             "fallback": None,
             "final_answer": final.model_dump(),
             "final_text": render_text(final, self._cited_sources(final, st)),
@@ -1344,7 +1350,7 @@ class Pipeline:
 
 
 def render_text(final: FinalAnswer, sources: list[dict[str, Any]] | None = None) -> str:
-    text = " ".join(f"{s.sentence} [{', '.join(s.claims)}]" for s in final.answer)
+    text = join_blocks([f"{s.sentence} [{', '.join(s.claims)}]" for s in final.answer])
     if final.assumptions_section:
         text += "\n\nAssumptions:\n" + "\n".join(
             f"- {s.sentence} [{', '.join(s.claims)}]" for s in final.assumptions_section
