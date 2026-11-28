@@ -55,7 +55,7 @@ EQUAL = "equal_budget"  # arm C: the token-budget-matched baseline (key kept for
 CORE = (BASELINE, TEAM, EQUAL)
 LABELS = {BASELINE: "A: standard baseline", TEAM: "B: Seed Chain team",
           EQUAL: f"C: {equal_budget.LABEL}"}  # fmt: skip
-PROTOCOL_VERSION = "three-arm-double-order-v2"
+PROTOCOL_VERSION = "three-arm-double-order-v3"
 DEVELOPMENT, PRIMARY = identity.DEVELOPMENT, identity.PRIMARY
 # Versions of every result-affecting calculation: recorded and checked on resume.
 VERSIONS = {
@@ -166,6 +166,8 @@ def team_metrics(result: dict[str, Any]) -> dict[str, Any]:
         "removed_sentences": len(result.get("removed_sentences", [])),
         "fallback_used": result.get("fallback") is not None,
         "fallback_reason": (result.get("fallback") or {}).get("reason"),
+        "team_outcome": (result.get("outcome") or {}).get("team"),
+        "stopped_kind": (result.get("stopped") or {}).get("kind"),
         "open_gaps": len(result.get("open_gaps", [])),
         "stage_status": {k: v.get("status") for k, v in stages.items()},
         **completion_grade(stages),
@@ -852,8 +854,10 @@ async def _generate(
             row["trace"] = p.partial_trace(row["error"])
     if arm.name not in (BASELINE, EQUAL):
         row["outcome"] = team_outcome(row, res)
-        if res is not None and res.get("fallback"):
+        if res is not None and res.get("fallback"):  # results written before Phase A only
             row["fallback"] = res["fallback"]
+        if res is not None and res.get("stopped"):  # the team stopped early (never a fallback)
+            row["stopped"] = res["stopped"]
         if row["outcome"] == "completed":  # an answer, but possibly with failed stages
             row.update({k: row["team"][k] for k in ("completion_grade", "degraded_stages",
                                                     "degraded_stage_count", "degradation_reasons")})  # fmt: skip

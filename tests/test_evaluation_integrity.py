@@ -392,7 +392,7 @@ def test_rows_and_fallbacks_report_logical_calls_and_attempts(env, monkeypatch):
         assert a["logical_calls"] == a["model_calls"]
         assert a["provider_request_attempts"] >= a["logical_calls"]
     assert rep["rows"][0]["arms"]["team"]["provider_request_attempts"] >= 1
-    fb = rep["rows"][0]["arms"]["team"]["fallback"]
+    fb = rep["rows"][0]["arms"]["team"]["stopped"]  # Phase A: a stop, never a fallback
     assert "request-attempt budget" in fb["reason"] and fb["provider_request_attempts"] >= 1
     md = rep["metadata"]["workload"]
     assert (
@@ -844,7 +844,7 @@ def test_new_settings_are_in_metadata_and_resume_keys(env):
               "request_attempt_accounting", "identity_policy", "completion_grade"):  # fmt: skip
         assert v[k]
     assert md["equal_budget"]["selector_max_attempts"] == 1
-    assert md["protocol"]["version"] == "three-arm-double-order-v2"
+    assert md["protocol"]["version"] == "three-arm-double-order-v3"  # Phase A outcomes
 
 
 def test_an_old_checkpoint_is_refused_not_reinterpreted(env):

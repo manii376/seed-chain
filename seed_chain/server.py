@@ -20,7 +20,7 @@ from starlette.responses import PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from seed_chain.config import Settings, load_settings
-from seed_chain.pipeline import InputError, Pipeline
+from seed_chain.pipeline import InputError, Pipeline, finalize_deadline, work_deadline
 from seed_chain.provider import BudgetExceeded, Provider, ProviderError, Runner, make_provider
 from seed_chain.search import SearchTool, make_search
 from seed_chain.store import DailyLimitReached, Store
@@ -37,7 +37,9 @@ SOLVE_DESCRIPTION = (
     "Submit a task to the full multi-agent team (planner, specialists, independent verifiers, "
     "final writer). Returns a job_id immediately; the team usually needs several minutes. Call "
     "trace(job_id) every 15-30 seconds until done is true. The completed result contains "
-    "final_text (the answer, each sentence tagged with the ids of the claims that support it), "
+    "final_text (the answer, each sentence tagged with the ids of the claims that support it; "
+    "if the team ran out of time or budget, outcome.team is partial and only claims that "
+    "passed verification are written, or unavailable with no answer), "
     "claim_trail (each claim with its evidence, verification and decision), sources (retrieved "
     "external sources, if search is enabled on this server) and a record of what each agent did."
 )
@@ -97,7 +99,13 @@ class JobService:
             concurrency=self.s.concurrency,
         )
         return Pipeline(
-            runner, self.s, self.search, on_event=lambda st, p: self.store.event(job_id, st, p)
+            runner,
+            self.s,
+            self.search,
+            on_event=lambda st, p: self.store.event(job_id, st, p),
+            # stop launching work early enough that finalization fits inside job_timeout_s
+            deadline_s=(work := work_deadline(self.s.job_timeout_s, self.s.model.timeout_s)),
+            finalize_by_s=max(work, finalize_deadline(self.s.job_timeout_s)),
         )
 
     @staticmethod
@@ -121,6 +129,12 @@ class JobService:
                 self.store.start(job_id)  # queued -> running only once a worker slot is free
                 coro = pipe.solve(prompt) if kind == "solve" else pipe.baseline(prompt)
                 result = await asyncio.wait_for(coro, timeout=self.s.job_timeout_s)
+            if (result.get("outcome") or {}).get("team") == "unavailable":
+                # the team stopped with nothing verified: a failed job, never an answer
+                error = f"no verified answer: {result['stopped']['reason']}"[:500]
+                partial = _drop_cached_tokens({**result, "error": error})
+                self.store.finish(job_id, None, error, partial=partial)
+                return
             self.store.finish(job_id, _drop_cached_tokens({"job_id": job_id, **result}))
         except asyncio.CancelledError:  # server shutdown, while queued or running
             self._fail(job_id, pipe, INTERRUPTED, interrupted=True)
@@ -168,6 +182,9 @@ class JobService:
         if job["status"] == "completed":
             view = bounded(job, self.s.max_trace_bytes)
             out["result"] = view["result"]
+            team = ((view["result"] or {}).get("outcome") or {}).get("team")
+            if team:  # "partial": stopped early, only verified claims were written
+                out["outcome"] = team
             if "truncated" in view:
                 out["truncated"] = view["truncated"]
         elif job["done"]:

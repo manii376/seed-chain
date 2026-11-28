@@ -239,18 +239,24 @@ def test_failed_job_keeps_completed_stages_in_partial_result():
         env = await call(c, "solve", prompt="Plan the batches.")
         return await wait_for(c, env["job_id"])
 
+    # Phase A: the work deadline (below the 0.5 s job timeout) stops the team; nothing was
+    # verified, so the job fails with the full trace as partial_result and no answer
     with serve(provider=stuck, job_timeout_s=0.5) as srv:
         t = with_client(srv.url, fn)
-    assert t["status"] == "failed" and t["done"] and t["error"] == "timeout after 0.5s"
+    assert t["status"] == "failed" and t["done"]
+    assert t["error"].startswith("no verified answer: work deadline")
     assert t["result"] is None and t["events"][-1]["stage"] == "job_failed"
     p = t["partial_result"]
-    assert p["mode"] == "solve" and p["error"] == t["error"]
-    assert p["plan"]["tasks"] and p["baseline_answer"]
+    assert p["mode"] == "solve" and p["error"] == t["error"] and p["final_answer"] is None
+    assert p["plan"]["tasks"] and p["baseline_answer"] and p["stopped"]["kind"] == "deadline"
+    assert p["baseline_answer"] not in p["final_text"]
     stages = p["stages"]
     assert {stages[s]["status"] for s in ("plan", "draft", "extract")} == {"completed"}
-    assert stages["specialists"] == {"status": "failed", "error": t["error"]}
-    for s in ("verification", "consistency", "revision", "write", "number_check", "leak_check"):
+    assert stages["specialists"]["status"] == "failed"
+    for s in ("verification", "consistency", "revision"):
         assert stages[s] == {"status": "not_executed"}
+    for s in ("write", "number_check", "leak_check"):
+        assert stages[s]["status"] == "skipped"
     assert p["claim_trail"] and {c["status"] for c in p["claim_trail"]} == {"pending"}
     assert p["usage"]["calls"] > 0 and p["usage"]["call_log"]
     assert all("cached_tokens" not in r for r in p["usage"]["call_log"])

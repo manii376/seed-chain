@@ -224,26 +224,28 @@ def test_pipeline_outcome_distinguishes_completion_from_fallback(solve):
     res, _ = solve()
     assert res["outcome"]["team"] == "completed" and res["fallback"] is None
     res, _ = solve(handlers={"specialist_worker": exhausted})
-    o = res["outcome"]
-    assert (o["team"], o["kind"], o["stage"]) == ("fallback", "budget", "specialists")
-    assert o["calls_used"] >= 1 and res["final_text"] == res["baseline_answer"]  # API keeps it
+    o = res["outcome"]  # Phase A: nothing was verified, so there is no answer (never the draft)
+    assert (o["team"], o["kind"], o["stage"]) == ("unavailable", "budget", "specialists")
+    assert o["calls_used"] >= 1 and res["fallback"] is None and res["final_answer"] is None
+    assert res["final_text"] != res["baseline_answer"]
 
 
-def test_fallback_is_never_judged_or_scored_as_a_team_answer(env, monkeypatch):
+def test_stopped_team_without_answer_is_never_judged_or_scored(env, monkeypatch):
     per_arm_providers(monkeypatch, team={"specialist_worker": exhausted})
     _, rep = run_eval(env / "r", limit="2")
     for row in rep["rows"]:
         t = row["arms"]["team"]
-        assert t["outcome"] == "fallback" and t["judge_text"] is None
-        assert t["fallback"]["kind"] == "budget" and t["fallback"]["stage"] == "specialists"
-        assert t["unsupported"]["status"] == "not_run" and "fallback" in t["unsupported"]["error"]
+        assert t["outcome"] == "incomplete" and t["judge_text"] is None and "fallback" not in t
+        assert t["stopped"]["kind"] == "budget" and t["stopped"]["stage"] == "specialists"
+        assert t["unsupported"]["status"] == "not_run"
+        assert "incomplete" in t["unsupported"]["error"]
         for c in row["comparisons"]:
             if "team" in c["pair"]:
                 assert c["outcome"] == "not_run" and c["winner_arm"] is None
                 assert all(j["status"] == "not_run" for j in c["judgments"])
     s = rep["summary"]["team"]
-    assert s["outcomes"] == {"completed": 0, "fallback": 2, "failed": 0, "incomplete": 0}
-    assert s["fallback_rate"] == 1.0 and s["items_ok"] == 0 and len(s["fallbacks"]) == 2
+    assert s["outcomes"] == {"completed": 0, "fallback": 0, "failed": 0, "incomplete": 2}
+    assert s["fallback_rate"] == 0.0 and s["items_ok"] == 0 and s["fallbacks"] == []
     vs = s["pairwise"]["baseline"]
     assert (vs["stable_wins"], vs["stable_losses"], vs["stable_ties"], vs["not_run"]) == (
         0,
