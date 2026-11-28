@@ -55,7 +55,7 @@ the same prompt prefix); per-call latency still carries a small timing signal.
 ## Resource limits
 
 Per-call timeout, bounded transport retries (`SEED_MAX_RETRIES`, 4xx except 408/409/429 not retried),
-bounded JSON repair retries, per-job call budget (`SEED_MAX_CALLS_PER_JOB`), per-job wall clock
+bounded JSON repair retries, per-job request-attempt budget (`SEED_MAX_CALLS_PER_JOB`: every outbound model HTTP attempt, retries and re-asks included), per-job wall clock
 (`SEED_JOB_TIMEOUT_S`, counted from when the job starts running, not while queued), concurrency
 semaphores for model calls and for jobs, caps on tasks, claims, gaps and messages per specialist,
 one communication round, two revision rounds. No loop in the pipeline is unbounded.
@@ -68,13 +68,15 @@ Public-endpoint controls, none of which needs authentication or blocks anyone by
 | Prompt length | `SEED_MAX_PROMPT_CHARS` | 20,000 characters | clear tool error, no job created |
 | Queue | 4 × `SEED_CONCURRENCY` jobs in the process | 16 | "server busy" tool error, no job created, quota not used |
 | Daily jobs | `SEED_MAX_JOBS_PER_DAY` (0 = off) | 100 per UTC day | plain-language tool error naming the reset time; `trace` polling is never counted |
-| Model calls per job | `SEED_MAX_CALLS_PER_JOB` | 300 | the team stops and discloses the baseline (`fallback`) |
+| Model request attempts per job | `SEED_MAX_CALLS_PER_JOB` | 120 HTTP attempts, retries and JSON re-asks included (also the maximum: higher values are a startup error) | the team stops and discloses the baseline (`fallback`) |
+| Output per call | `SEED_MAX_TOKENS` | 8,192 tokens | a reply cut off at the limit, or with empty content, fails the call; it is never used as an answer |
 | Job wall clock | `SEED_JOB_TIMEOUT_S` | 900 s | job `failed` with its partial trace |
 | `trace` response size | `SEED_MAX_TRACE_BYTES` | 40,000 bytes | largest sections replaced by stubs; paged with `trace(job_id, section, page)`; views of finished jobs cached |
 | Idle event streams | GET `/mcp` | — | 405 (JSON responses never need the stream), so idle connections cannot pile up |
 
-Daily model calls are bounded by `SEED_MAX_JOBS_PER_DAY` × `SEED_MAX_CALLS_PER_JOB`; upstream HTTP
-requests by that × (`SEED_MAX_RETRIES` + 1), because transport retries are not counted as calls. That is a
+Daily upstream model HTTP requests are bounded by `SEED_MAX_JOBS_PER_DAY` × `SEED_MAX_CALLS_PER_JOB`,
+because every attempt (transport retries and JSON re-asks included) counts against the job cap. Search
+requests are not model requests and are not part of this bound. That is a
 runaway backstop, not a spending cap: anyone can use up the daily quota, after which judges are
 refused until 00:00 UTC. The real spending control is a hard limit on the provider account,
 configured with the provider.

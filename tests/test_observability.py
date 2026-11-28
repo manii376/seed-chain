@@ -16,6 +16,7 @@ from seed_chain.mock import MockProvider
 from seed_chain.pipeline import STAGES, Pipeline
 from seed_chain.provider import (
     Completion,
+    IncompleteOutput,
     LLMRequest,
     OpenAICompatibleProvider,
     ProviderError,
@@ -42,8 +43,8 @@ def _run(out, *extra, limit="2"):
 
 
 def _providers(monkeypatch, **handlers_by_arm):
-    """Mock handlers per arm. Arms are built in the order baseline, team, judge."""
-    order = iter(["baseline", "team", "judge"])
+    """Mock handlers per arm. Arms are built in the order baseline, team, equal_budget, judge."""
+    order = iter(["baseline", "team", "equal_budget", "judge"])
     monkeypatch.setattr(
         harness,
         "make_provider",
@@ -93,8 +94,10 @@ def test_team_trace_and_per_call_usage_are_saved(env):
     assert base["trace"]["stages"] == {"generalist_answer": {"status": "completed"}}
     assert [c["agent"] for c in base["call_log"]] == ["generalist_answer"]
     assert base["judge_usage"]["call_log"][0]["agent"] == "unsupported_claim_judge"
-    pw = row["pairwise"][0]
-    assert pw["status"] == "completed" and pw["judge_usage"]["calls"] == pw["attempts"] == 1
+    c = row["comparisons"][0]
+    assert c["pair"] == ["baseline", "team"] and c["outcome"] == "stable_tie"
+    for j in c["judgments"]:  # both orders, each one judge call with its own usage
+        assert j["status"] == "completed" and j["judge_usage"]["calls"] == j["attempts"] == 1
     assert "thinking" in rep["metadata"]["token_notes"]
 
 
@@ -152,15 +155,15 @@ def test_failed_arm_keeps_usage_and_partial_trace_and_leaves_means(env, monkeypa
     assert st["draft"]["status"] == "failed" and "503" in st["draft"]["error"]
     assert st["verification"] == {"status": "not_executed"}
     assert t["unsupported"]["status"] == "not_run" and t["unsupported"]["unsupported"] is None
-    assert first["pairwise"][0]["status"] == "not_run"
+    assert first["comparisons"][0]["outcome"] == "not_run"  # baseline vs the failed team
 
     s = rep["summary"]["team"]
     assert (s["items_ok"], s["items_error"]) == (1, 1)
     assert s["failed_arm_model_calls"] == t["model_calls"]
     assert s["total_model_calls"] == second["arms"]["team"]["model_calls"]
     assert s["unsupported_judge"]["not_run"] == 1
-    pw = s["pairwise_vs_baseline"]
-    assert pw["arm_failed"] == pw["not_judged"] == 1 and pw["judge_failed"] == 0
+    pw = s["pairwise"]["baseline"]
+    assert pw["not_run"] == 1 and pw["unjudged"] == 0 and pw["stable_ties"] == 1
     d = rep["disclosure"]["team"]
     ok_t, ok_b = second["arms"]["team"], second["arms"]["baseline"]
     assert d["paired_items"] == 1
@@ -232,13 +235,15 @@ def test_failed_pairwise_judge_is_not_a_tie_or_loss(env, monkeypatch, capsys):
     _providers(monkeypatch, judge={"pairwise_judge": lambda v: "no verdict"})
     rep = _run(env)
     for row in rep["rows"]:
-        p = row["pairwise"][0]
-        assert p["status"] == "failed" and "winner_arm" not in p and p["attempts"] == 3
-        assert len(p["judge_usage"]["call_log"]) == 3
-    pw = rep["summary"]["team"]["pairwise_vs_baseline"]
-    assert (pw["wins"], pw["losses"], pw["ties"]) == (0, 0, 0)
-    assert pw["not_judged"] == pw["judge_failed"] == 2 and pw["arm_failed"] == 0
-    assert "not counted as ties or losses" in capsys.readouterr().out
+        for c in row["comparisons"]:
+            assert c["outcome"] == "unjudged" and c["winner_arm"] is None
+            for p in c["judgments"]:
+                assert p["status"] == "failed" and "winner_arm" not in p and p["attempts"] == 3
+                assert len(p["judge_usage"]["call_log"]) == 3
+    pw = rep["summary"]["team"]["pairwise"]["baseline"]
+    assert (pw["stable_wins"], pw["stable_losses"], pw["stable_ties"]) == (0, 0, 0)
+    assert pw["unjudged"] == 2 and pw["not_run"] == 0 and pw["position_sensitive"] == 0
+    assert "not ties or losses" in capsys.readouterr().out
 
 
 def test_metrics_from_failed_stages_are_unknown_not_zero(env, monkeypatch):
@@ -309,8 +314,14 @@ def test_reported_reasoning_tokens_are_captured():
         "usage": {"prompt_tokens": 5, "completion_tokens": 9,
                   "completion_tokens_details": {"reasoning_tokens": 7}},
     }  # fmt: skip
-    c = asyncio.run(_http(payload).complete(REQ))
+    # MP8 (H1): a reply cut off at max_tokens is rejected, but what it reported is still kept
+    with pytest.raises(IncompleteOutput) as e:
+        asyncio.run(_http(payload).complete(REQ))
+    c = e.value.completion
     assert (c.reasoning_tokens, c.reasoning_chars, c.finish_reason) == (7, None, "length")
+    payload["choices"][0]["finish_reason"] = "stop"
+    c = asyncio.run(_http(payload).complete(REQ))
+    assert (c.reasoning_tokens, c.text) == (7, "hi")
 
 
 def test_provider_error_is_logged_with_its_transport_attempts(monkeypatch):
@@ -350,7 +361,7 @@ def test_arms_with_missing_usage_are_left_out_of_token_metrics(env, monkeypatch)
             c.usage_reported = req.name != "lead_planner"
             return c
 
-    providers = iter([MockProvider(), PartialUsage(), MockProvider()])
+    providers = iter([MockProvider(), PartialUsage(), MockProvider(), MockProvider()])
     monkeypatch.setattr(harness, "make_provider", lambda cfg, r=2: next(providers))
     rep = _run(env)
     t = rep["rows"][0]["arms"]["team"]

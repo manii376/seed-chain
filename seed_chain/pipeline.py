@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from seed_chain import arithmetic
+from seed_chain.answer_format import join_blocks
 from seed_chain.config import Settings
 from seed_chain.contracts import (
     BlindVerification,
@@ -54,6 +55,20 @@ STAGES = (
 
 _PROVENANCE = " [provenance: "  # Python-written suffix on a "source" claim's evidence.detail
 _WEB_URL = re.compile(r"https?://[^\s<>()\[\]\"'`]+", re.IGNORECASE)
+
+
+def cited_urls(text: str) -> set[str]:
+    """Whole URLs written in `text`, each as written and without trailing sentence punctuation.
+    Matching is by equality only: https://e.test/p is not cited by https://e.test/page, by
+    https://e.test/p?q=1, or by a URL that merely contains it (https://x.test/?u=https://e.test/p).
+    """
+    out = set()
+    for m in _WEB_URL.finditer(text):
+        out.add(m.group(0))
+        out.add(m.group(0).rstrip(".,;:!?"))
+    return out
+
+
 SOURCE_NOTES = {
     "disabled": "External search is disabled on this server, so no source titles or URLs exist. "
     "Each claim's evidence says whether it came from the request (given), a checked calculation, "
@@ -400,10 +415,17 @@ class Pipeline:
             # The team could not finish: the (disclosed, unverified) baseline is the best available.
             st.warnings.append(f"team pipeline stopped: {e}")
             self.emit("fallback", reason=str(e))
+            stage = next((k for k, v in st.stages.items() if v.get("status") == "running"), None)
+            fallback = {"used": "baseline", "reason": str(e),
+                        "kind": e.kind if isinstance(e, BudgetExceeded) else "provider_error",
+                        "stage": stage, "calls_used": self.r.usage.calls,
+                        "provider_request_attempts": self.r.usage.provider_request_attempts}  # fmt: skip
             return {
                 **base,
                 "status": "completed",
-                "fallback": {"used": "baseline", "reason": str(e)},
+                # NOT a team answer: the baseline draft is returned so API users still get one
+                "outcome": {"team": "fallback", **fallback},
+                "fallback": fallback,
                 "final_answer": None,
                 "final_text": baseline,
                 **self._trail(st, error=str(e)),
@@ -413,6 +435,11 @@ class Pipeline:
         return {
             **base,
             "status": "completed",
+            "outcome": {
+                "team": "completed",
+                "calls_used": self.r.usage.calls,
+                "provider_request_attempts": self.r.usage.provider_request_attempts,
+            },
             "fallback": None,
             "final_answer": final.model_dump(),
             "final_text": render_text(final, self._cited_sources(final, st)),
@@ -1182,6 +1209,7 @@ class Pipeline:
         u = self.r.usage.report()
         u["model"] = self.r.cfg.model
         u["estimated_cost_usd"] = self.r.cost_usd()
+        u.update(self.r.reported_cost())  # provider-reported; complete or explicitly not
         return u
 
     # ---------------- provenance
@@ -1204,6 +1232,8 @@ class Pipeline:
             if src is None:
                 src = {"id": f"S{len(st.sources) + 1}", "title": title, "url": url,
                        "snippet": r.snippet, "retrieved": []}  # fmt: skip
+                if meta := getattr(r, "meta", None):  # provider metadata as returned (e.g. score)
+                    src["meta"] = meta
                 st.sources.append(src)
             src["retrieved"].append({**retrieval, "query": query[:300]})
             ids.append(src["id"])
@@ -1225,10 +1255,11 @@ class Pipeline:
             if origin == "specialist"
             else set()  # the baseline draft is written without tools: it cannot cite a result
         )
+        urls = cited_urls(detail)
         cited = [
             x for x in st.sources
             if x["id"] in seen
-            and (re.search(rf"\b{x['id']}\b", detail) or (x["url"] and x["url"] in detail))
+            and (re.search(rf"\b{x['id']}\b", detail) or (x["url"] and x["url"] in urls))
         ]  # fmt: skip
         st.claim_sources[c.id] = [x["id"] for x in cited]
         refs = "; ".join(
@@ -1319,7 +1350,7 @@ class Pipeline:
 
 
 def render_text(final: FinalAnswer, sources: list[dict[str, Any]] | None = None) -> str:
-    text = " ".join(f"{s.sentence} [{', '.join(s.claims)}]" for s in final.answer)
+    text = join_blocks([f"{s.sentence} [{', '.join(s.claims)}]" for s in final.answer])
     if final.assumptions_section:
         text += "\n\nAssumptions:\n" + "\n".join(
             f"- {s.sentence} [{', '.join(s.claims)}]" for s in final.assumptions_section

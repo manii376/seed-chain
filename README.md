@@ -86,9 +86,9 @@ stdio (Claude Desktop / Claude Code `.mcp.json` style):
     "seed-chain": {
       "command": "/path/to/seed-chain/.venv/bin/seed-chain",
       "env": {
-        "SEED_BASE_URL": "https://api.openai.com/v1",
-        "SEED_API_KEY": "sk-...",
-        "SEED_MODEL": "gpt-4o-mini",
+        "SEED_BASE_URL": "https://openrouter.ai/api/v1",
+        "SEED_API_KEY": "<your OpenRouter key>",
+        "SEED_MODEL": "qwen/qwen3-14b",
         "SEED_DB_PATH": "/path/to/seed_chain.db",
         "SEED_SOLVE_WAIT_S": "600"
       }
@@ -160,7 +160,7 @@ limit give `{"error": "..."}` in plain language and create no job.
 
 `baseline` result: `{"job_id", "mode": "baseline", "answer": "...", "usage": {...}, "latency_s"}`.
 
-**Sources.** With search enabled (`SEED_SEARCH=searxng`), every search result is recorded as
+**Sources.** With search enabled (`SEED_SEARCH=tavily` or `searxng`), every search result is recorded as
 `S1`, `S2`… as the search tool returned it (title flattened to one line; only plain `http(s)` URLs are kept). A claim whose
 evidence type is `source` is linked to a result only if its evidence cites one that its own
 specialist was shown; Python then appends `[provenance: S1 = <title> <url>]` to `evidence.detail`,
@@ -207,17 +207,42 @@ Details: [docs/architecture.md](docs/architecture.md).
 ## Evaluation
 
 ```bash
+seed-chain-preflight                                          # offline config check (no calls)
 seed-chain-eval --provider mock --limit 2                     # offline dry run (numbers meaningless)
-seed-chain-eval                                               # equal-model: both arms use SEED_*
-SEED_TEAM_MODEL=qwen2.5:7b-instruct SEED_TEAM_BASE_URL=http://localhost:11434/v1 \
-SEED_BASELINE_MODEL=gpt-4o seed-chain-eval                    # David vs Goliath
+seed-chain-eval                                               # three arms, all on SEED_* (not run yet)
 seed-chain-eval --ablations all                               # one extra team arm per ablation
 ```
 
+**Three arms, judged blind in both orders** (full protocol: [docs/EVALUATION_PROTOCOL.md](docs/EVALUATION_PROTOCOL.md)):
+
+- A, the standard baseline: one direct answer.
+- B, the Seed Chain team.
+- C, the token-budget-matched baseline: the same single model writes independent candidates and
+  picks one itself, using about the same reported tokens as B on that item (within 5%, compared
+  exactly, or the item is marked `budget_matched: false`). Matching reported tokens does not
+  establish equal underlying compute; cost and latency are measured separately.
+
+Every pair (A–B, A–C, B–C) is judged twice under the neutral labels `Answer 1` and `Answer 2`,
+once in each order. The result for a pair is one of: a stable win, a stable tie,
+position-sensitive, unjudged or not run. A team fallback to the baseline is never judged or
+scored as a team answer. Every preregistered item keeps an outcome for every arm (clean or
+degraded completion, fallback, failed, interrupted, not run, unverified), every rate carries its
+numerator and denominator, and pairwise results are reported over all items and, separately,
+over the items where all three arms produced a judgeable answer. All answers share one answer
+format (`prompts/shared/answer_format.md`).
+
+Runs are `--mode development` (default: provider identity recorded, never enforced, never
+reported as preregistered) or `--mode primary` (requires a committed preregistration manifest
+and a verified provider and model snapshot on every application-model reply; see the protocol).
+
 Prompts are in `benchmarks/prompts.jsonl`. These are public examples from unrelated fields, not the
-judges' prompts. Results are written to `results/<timestamp>.json`, covering unsupported-sentence
-rate, key-point coverage, uncertainty handling, claim support coverage, contradictions, revision
-effectiveness, latency, calls, tokens, cost and a blind pairwise verdict with randomised order.
+judges' prompts. Results are written to `results/<timestamp>.json`, covering:
+
+- unsupported-sentence rate;
+- key-point, caveat and constraint coverage heuristics, and an optional reference-pattern match;
+- uncertainty handling, claim support coverage, contradictions and revision effectiveness;
+- latency, calls, tokens and cost, generation and judging kept separate;
+- per-pair blind outcomes, with the order-reversal disagreement rate.
 Compute differences between the arms are disclosed in the output.
 
 The same file is a checkpoint. It is created when the run starts and rewritten atomically (temp
@@ -244,6 +269,37 @@ finished call, so a hard kill shows how far it got.
 **No benchmark results are published in this repo.** The one real-model smoke test (qwen3:4b, one
 item) is described in `docs/REAL_MODEL_SMOKE_TEST.md`; it is not a benchmark.
 
+### Hosted providers (OpenRouter and Tavily)
+
+The defaults target OpenRouter, an OpenAI-compatible API, so no extra provider code is involved.
+None of this has been called live yet; every test uses mocked HTTP.
+
+| Role | Configured by | Default model |
+|---|---|---|
+| Every runtime role (planner, specialists, extractor, question writer, blind verifier, comparer, consistency checker, gap answerer, revision worker, leak checker, closed-book writer) and the generalist baseline | `SEED_*` (key A) | `qwen/qwen3-14b` |
+| Evaluation team and baseline arms | `SEED_TEAM_*` / `SEED_BASELINE_*`, falling back to `SEED_*` | `qwen/qwen3-14b`; the preflight requires identical settings |
+| Evaluation judges (unsupported-claim and pairwise) | `SEED_JUDGE_*` (key B); never falls back to `SEED_API_KEY` | `google/gemini-3.8-flash` |
+
+1. **OpenRouter:** create two keys in the dashboard, each with its own credit limit and with
+   auto-recharge off (proposed: key A $4 for the application, key B $1 for the judge). Set them as
+   `SEED_API_KEY` and `SEED_JUDGE_API_KEY` in the server environment (Railway variables), never in
+   Git. The judge refuses to run on the application key.
+2. **Tavily** (optional web search): create a free API key (1,000 credits a month; one basic search
+   costs one credit). Set `SEED_SEARCH=tavily` and `SEED_TAVILY_API_KEY`. The key stays on the
+   server. Results are untrusted data: titles, URLs and snippets are kept as returned, and nothing
+   is invented.
+3. **Check offline:** run `seed-chain-preflight` (add `--production` for the public server and
+   `--require-search` to insist on search). It prints the role mapping and whether each key is set,
+   never its value. It ends with `READY FOR MOCK TESTING`, `READY FOR LIVE PROVIDER CONNECTION`
+   (configuration only), `MISSING CREDENTIALS` or `INVALID CONFIGURATION`.
+4. **Local testing without spending:** `SEED_PROVIDER=mock`, or a local Ollama with
+   `SEED_BASE_URL=http://localhost:11434/v1`, `SEED_MODEL=<local model>`,
+   `SEED_JUDGE_BASE_URL=http://localhost:11434/v1` and `SEED_JUDGE_MODEL=<another local model>`.
+
+Model ids and prices change. Check them on openrouter.ai before any paid use. OpenRouter's
+per-call `usage.cost` is recorded as `reported_cost_usd`. `estimated_cost_usd` uses only the prices
+you configure, and is `null` when any call reported no usage.
+
 ## Environment variables
 
 See [.env.example](.env.example) for the full annotated list. The main ones:
@@ -251,22 +307,55 @@ See [.env.example](.env.example) for the full annotated list. The main ones:
 | Variable | Default | Meaning |
 |---|---|---|
 | `SEED_PROVIDER` | `openai` | `openai` (any OpenAI-compatible API) or `mock` |
-| `SEED_BASE_URL` | `https://api.openai.com/v1` | API base URL |
-| `SEED_API_KEY` | empty | Bearer key (empty for keyless local servers) |
-| `SEED_MODEL` | `gpt-4o-mini` | model name |
+| `SEED_BASE_URL` | `https://openrouter.ai/api/v1` | API base URL |
+| `SEED_API_KEY` | empty | Bearer key A (empty for keyless local servers) |
+| `SEED_MODEL` | `qwen/qwen3-14b` | model name (all runtime roles and the baseline) |
 | `SEED_TEMPERATURE` | per prompt | overrides every prompt's temperature |
-| `SEED_MAX_TOKENS` | 2048 | max completion tokens per call |
-| `SEED_MAX_CALLS_PER_JOB` | 300 | hard budget per job |
+| `SEED_MAX_TOKENS` | 8192 | max output tokens per call (reasoning counts against it); a reply cut off at this limit fails the call |
+| `SEED_MAX_CALLS_PER_JOB` | 120 | outbound model HTTP request attempts per job (every retry and JSON re-ask counts; none is sent after the cap); values above 120 are refused at startup. Not a spending limit: set a credit limit on the provider account |
+| `SEED_MODEL_SEED` | 1234 | OpenAI-standard `seed`, sent to every server (`none` to omit) |
+| `SEED_PROVIDER_ORDER` / `SEED_QUANTIZATIONS` / `SEED_ALLOW_FALLBACKS` | `deepinfra/fp8` / `fp8` / `false` | OpenRouter routing (sent only to openrouter.ai); `none` clears a list |
+| `SEED_REASONING` | `off` | OpenRouter reasoning: `off` sends `{"enabled": false}`; `minimal`/`low`/`medium`/`high` send `{"effort": ...}` |
 | `SEED_CONCURRENCY` | 4 | concurrent model calls / jobs |
 | `SEED_JOB_TIMEOUT_S` | 900 | per-job wall clock |
 | `SEED_SOLVE_WAIT_S` | 0 | wait for inline result before returning a handle |
-| `SEED_SEARCH` / `SEED_SEARCH_URL` | `none` | `searxng` + URL to enable search |
+| `SEED_SEARCH` | `none` | `tavily` (with `SEED_TAVILY_API_KEY`) or `searxng` (with `SEED_SEARCH_URL`) |
 | `SEED_DB_PATH` | `seed_chain.db` | SQLite file (container: `/data/seed_chain.db`) |
 | `SEED_MAX_JOBS_PER_DAY` | 100 | accepted solve+baseline jobs per UTC day (0 = off); polling not counted |
 | `SEED_MAX_REQUEST_BYTES` | 262144 | HTTP request body limit (413 above it) |
 | `SEED_MAX_TRACE_BYTES` | 40000 | `trace` response budget before sections are paged (0 = off) |
 | `SEED_TRANSPORT` / `SEED_HOST` / `PORT` | `stdio` / `127.0.0.1` / 8000 | server transport, bind address, port (container: `streamable-http` / `0.0.0.0` / 8000) |
-| `SEED_TEAM_*`, `SEED_BASELINE_*`, `SEED_JUDGE_*` | fall back to `SEED_*` | per-arm evaluation models |
+| `SEED_TEAM_*`, `SEED_BASELINE_*` | fall back to `SEED_*` | evaluation arms (keep identical) |
+| `SEED_JUDGE_*` | OpenRouter, `google/gemini-3.8-flash`, **no key**, `google-ai-studio`, reasoning `low`, 8192 tokens | evaluation judge; needs its own `SEED_JUDGE_API_KEY`; never inherits the application's key, routing, reasoning or budget |
+
+## Release notes
+
+**MP13.** Formatting and reporting changes only; no measured quality claim.
+
+- `solve`'s `final_text` keeps a bold-only label line such as `**Steps**` on its own line
+  (it was merged into the next sentence) and keeps the indentation of nested list items.
+- Evaluation results: pairwise results are reported as `pairwise_all_items` (the headline),
+  `pairwise_common_items` and `pairwise_completed_only` (conditional), each with its
+  denominator; new `unknown_usage` section; disclosure totals include work in progress and
+  work discarded on resume, each attempt counted once; identity records carry explicit
+  requested/returned quantization fields (`returned_quantization` is always null).
+- Primary mode is bound to `docs/EVALUATION_PROTOCOL.md` and refuses untracked or uncommitted
+  files under `seed_chain/`, `prompts/`, `pyproject.toml` and `requirements.lock`.
+
+**MP11 (user-visible output changes).** These change what the MCP tools return. They are
+formatting and accounting changes, not measured quality improvements.
+
+- `baseline` and `solve` follow the same shared answer format, which now explicitly allows
+  headings, bulleted and numbered lists, and Markdown tables.
+- `solve`'s `final_text` keeps the team writer's structure: list items and table rows stay on
+  their own lines, and headings and paragraphs are separated, instead of every sentence being
+  joined into one paragraph. Claim tags are still appended per sentence.
+- The per-job limit (`SEED_MAX_CALLS_PER_JOB`, 120) now counts every outbound model HTTP
+  attempt, including transport retries and JSON re-asks. Jobs that retry often reach it sooner
+  and fall back to the disclosed baseline. Traces report `calls` (logical) and
+  `provider_request_attempts` separately.
+- A model call whose request failed without reporting usage now counts as unknown usage, never
+  as zero tokens, so such jobs report no cost estimate.
 
 ## Known limitations
 

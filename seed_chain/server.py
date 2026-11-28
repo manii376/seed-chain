@@ -76,7 +76,9 @@ class JobService:
     ) -> None:
         self.s = settings
         self.provider = provider or make_provider(settings.model, settings.max_retries)
-        self.search = search or make_search(settings.search, settings.search_url)
+        self.search = search or make_search(
+            settings.search, settings.search_url, settings.search_api_key
+        )
         self.store = store or Store(settings.db_path)
         self._tasks: set[asyncio.Task[None]] = set()
         # finished jobs never change, so their (possibly paged) views are cached: polling a large
@@ -296,7 +298,10 @@ def main() -> None:
             parser.error(f"PORT must be an integer from 1 to 65535, got {raw!r}")
     if not 0 < args.port < 65536:
         parser.error(f"port must be an integer from 1 to 65535, got {args.port}")
-    settings = load_settings()
+    try:
+        settings = load_settings()
+    except ValueError as e:  # a bad SEED_* value, e.g. SEED_MAX_CALLS_PER_JOB above 120
+        parser.error(str(e).splitlines()[0])
     logging.basicConfig(
         level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s %(message)s"
     )
@@ -310,6 +315,9 @@ def main() -> None:
             settings.db_path,
             e,
         )
+        raise SystemExit(1) from None
+    except ValueError as e:  # e.g. SEED_SEARCH=tavily without SEED_TAVILY_API_KEY
+        log.error("invalid configuration: %s", e)
         raise SystemExit(1) from None
     if args.transport == "stdio":
         build_server(service).run()

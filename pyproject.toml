@@ -17,6 +17,7 @@ dev = ["pytest>=8", "ruff>=0.6"]
 [project.scripts]
 seed-chain = "seed_chain.server:main"
 seed-chain-eval = "seed_chain.evaluation.harness:main"
+seed-chain-preflight = "seed_chain.preflight:main"
 
 [build-system]
 requires = ["hatchling"]

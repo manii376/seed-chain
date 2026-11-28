@@ -71,9 +71,11 @@ def test_saves_at_start_after_each_arm_and_each_case(env, monkeypatch):
         ("started", "running", 0),
         (f"{a}:baseline", "running", 0),
         (f"{a}:team", "running", 0),
+        (f"{a}:equal_budget", "running", 0),  # MP9: arm C runs after the team (its budget)
         (f"{a}:done", "running", 1),
         (f"{b}:baseline", "running", 1),
         (f"{b}:team", "running", 1),
+        (f"{b}:equal_budget", "running", 1),
         (f"{b}:done", "running", 2),
         ("finished", "completed", 2),
     ]
@@ -83,7 +85,18 @@ def test_saves_at_start_after_each_arm_and_each_case(env, monkeypatch):
 def test_final_result_is_compatible(env, capsys):
     assert _main(env) == 0
     rep = _load(_only(env))
-    assert set(rep) == {"metadata", "rows", "summary", "disclosure"}
+    assert set(rep) == {
+        "metadata",
+        "rows",
+        "summary",
+        "disclosure",
+        "accounting",
+        "pairwise_all_items",
+        "pairwise_common_items",
+        "pairwise_completed_only",
+        "unknown_usage",
+        "identity",
+    }
     md = rep["metadata"]
     assert md["status"] == "completed" and md["finished_at"] and md["evaluation_id"]
     assert md["progress"]["current_item"] is None and md["progress"]["completed_items"] == 2
@@ -124,7 +137,8 @@ def test_malformed_model_responses_are_recorded_not_fatal(env, monkeypatch):
     assert _main(env) == 0
     rep = _load(_only(env))
     assert rep["metadata"]["status"] == "completed" and len(rep["rows"]) == 2
-    assert all("error" in p for row in rep["rows"] for p in row["pairwise"])
+    judgments = [j for row in rep["rows"] for c in row["comparisons"] for j in c["judgments"]]
+    assert judgments and all(j.get("error") for j in judgments)  # recorded, never a verdict
 
 
 def test_intermediate_write_failure_warns_and_continues(env, monkeypatch, capsys):
@@ -178,7 +192,7 @@ def test_resume_reuses_finished_work_without_new_calls(env, monkeypatch):
 
     calls = _spy_arms(monkeypatch)
     assert _main(env, "--seed", "3", "--resume", str(old_path)) == 0
-    assert calls == [(0, "team")]  # only the unfinished arm of item 2 ran again
+    assert calls == [(0, "team"), (0, "equal_budget")]  # only item 2's unfinished arms
     assert old_path.read_text(encoding="utf-8") == old_text  # earlier checkpoint untouched
     new_path = next(p for p in env.glob("*.json") if p != old_path)
     new, old = _load(new_path), json.loads(old_text)
@@ -189,8 +203,8 @@ def test_resume_reuses_finished_work_without_new_calls(env, monkeypatch):
         new["rows"][1]["arms"]["baseline"]
         == old["metadata"]["progress"]["current_item"]["arms"]["baseline"]
     )
-    pos = [[p["positions"] for p in r["pairwise"]] for r in new["rows"]]
-    assert pos == [[p["positions"] for p in r["pairwise"]] for r in fresh["rows"]]
+    pos = [[c["first_positions"] for c in r["comparisons"]] for r in new["rows"]]
+    assert pos == [[c["first_positions"] for c in r["comparisons"]] for r in fresh["rows"]]
 
 
 def test_resume_refuses_mismatched_or_malformed_checkpoint(env, monkeypatch):
@@ -211,9 +225,10 @@ def test_resume_refuses_mismatched_or_malformed_checkpoint(env, monkeypatch):
 
 
 def _no_latency(summary):
-    return {
-        arm: {k: v for k, v in m.items() if k != "mean_latency_s"} for arm, m in summary.items()
-    }
+    """The summary without wall-clock fields, at any depth (MP9 adds operational latency)."""
+    if isinstance(summary, dict):
+        return {k: _no_latency(v) for k, v in summary.items() if "latency" not in k}
+    return summary
 
 
 def test_hard_kill_after_baseline_resumes_without_repeating_calls(env, monkeypatch):
@@ -236,7 +251,8 @@ def test_hard_kill_after_baseline_resumes_without_repeating_calls(env, monkeypat
     calls = _spy_arms(monkeypatch)
     out = env.parent / "resumed"
     assert _main(out, "--seed", "5", "--resume", str(killed)) == 0
-    assert calls == [(0, "team"), (1, "baseline"), (1, "team")]  # baseline of item 1 not rerun
+    assert calls == [(0, "team"), (0, "equal_budget"), (1, "baseline"), (1, "team"),
+                     (1, "equal_budget")]  # baseline of item 1 not rerun  # fmt: skip
     new = _load(_only(out))
     assert new["metadata"]["status"] == "completed"
     assert (
@@ -250,8 +266,8 @@ def test_hard_kill_after_baseline_resumes_without_repeating_calls(env, monkeypat
         for k, v in d.items()
     }
     assert no_wall_clock(new["disclosure"]) == no_wall_clock(full["disclosure"])
-    pos = [[p["positions"] for p in r["pairwise"]] for r in new["rows"]]
-    assert pos == [[p["positions"] for p in r["pairwise"]] for r in full["rows"]]
+    pos = [[c["first_positions"] for c in r["comparisons"]] for r in new["rows"]]
+    assert pos == [[c["first_positions"] for c in r["comparisons"]] for r in full["rows"]]
 
 
 def test_kill_during_pairwise_reruns_only_the_judge(env, monkeypatch):
@@ -264,13 +280,14 @@ def test_kill_during_pairwise_reruns_only_the_judge(env, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         _main(env, "--limit", "1")
     old = _only(env)
-    assert list(_load(old)["metadata"]["progress"]["current_item"]["arms"]) == ["baseline", "team"]
+    arms = list(_load(old)["metadata"]["progress"]["current_item"]["arms"])
+    assert arms == ["baseline", "team", "equal_budget"]
     monkeypatch.setattr(harness, "pairwise", real_pw)
     calls = _spy_arms(monkeypatch)
     assert _main(env, "--limit", "1", "--resume", str(old)) == 0
     assert calls == []
     new = _load(next(p for p in env.glob("*.json") if p != old))
-    assert new["metadata"]["status"] == "completed" and len(new["rows"][0]["pairwise"]) == 1
+    assert new["metadata"]["status"] == "completed" and len(new["rows"][0]["comparisons"]) == 3
 
 
 def test_resume_refuses_other_code_version_and_malformed_rows(env, monkeypatch):

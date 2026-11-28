@@ -72,7 +72,11 @@ def test_m1_malformed_200_is_provider_error(body):
 
 
 def test_m1_null_usage_tokens():
-    payload = {"choices": [{"message": {"content": "hi"}}], "usage": {"prompt_tokens": None}}
+    payload = {
+        "choices": [{"message": {"content": "hi"}}],
+        "usage": {"prompt_tokens": None},
+        "model": ModelConfig().model,
+    }  # a real OpenRouter reply always names its model
     prov = OpenAICompatibleProvider(ModelConfig(), max_retries=0)
     prov._client = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda r: httpx.Response(200, content=json.dumps(payload)))

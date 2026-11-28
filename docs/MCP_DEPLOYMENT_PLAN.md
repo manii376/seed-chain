@@ -171,11 +171,13 @@ or both, and the error would be a non-retried HTTP 400. If JSON mode is unsuppor
 | Variable | Value | Why |
 |---|---|---|
 | `SEED_PROVIDER` | `openai` | Hosted OpenAI-compatible API |
-| `SEED_BASE_URL` | Provider base URL ending in `/v1` | — |
-| `SEED_API_KEY` | From the secret store | — |
-| `SEED_MODEL` | The chosen model id | — |
+| `SEED_BASE_URL` | `https://openrouter.ai/api/v1` (the default) | OpenAI-compatible |
+| `SEED_API_KEY` | Key A from the secret store | Application key with its own credit limit (§14) |
+| `SEED_MODEL` | `qwen/qwen3-14b` (the default) | Every runtime role and the baseline |
 | `SEED_JSON_MODE` | `true` only if the provider supports `json_object` | Avoids HTTP 400 |
-| `SEED_MAX_TOKENS` | 2048–4096 | Room for JSON outputs |
+| `SEED_MAX_TOKENS` | 8192 (default) | Reasoning counts against it; a reply cut off at the limit fails the call |
+| `SEED_PROVIDER_ORDER` / `SEED_QUANTIZATIONS` / `SEED_ALLOW_FALLBACKS` | `deepinfra/fp8` / `fp8` / `false` (defaults) | One pinned OpenRouter endpoint (§15) |
+| `SEED_REASONING` / `SEED_MODEL_SEED` | `off` / `1234` (defaults) | Explicit and identical for every role |
 | `SEED_TIMEOUT_S` | 120 | Per call |
 | `SEED_JOB_TIMEOUT_S` | Measured team-job time × 2, at least 900 | Job fails cleanly, never hangs |
 | `SEED_SOLVE_WAIT_S` | `0` | Rule 9: return the job id immediately |
@@ -184,9 +186,9 @@ or both, and the error would be a non-retried HTTP 400. If JSON mode is unsuppor
 | `SEED_MAX_TRACE_BYTES` | 40000 | Larger traces are paged with `trace(job_id, section, page)` |
 | `SEED_TRANSPORT` / `SEED_HOST` / `PORT` | set by the image | `streamable-http` / `0.0.0.0` / platform port |
 | `SEED_CONCURRENCY` | 2–4 | Section 6 |
-| `SEED_MAX_CALLS_PER_JOB` | 300 (default) | Per-job budget |
+| `SEED_MAX_CALLS_PER_JOB` | 120 (default and maximum) | Per-job budget; see §15 for what it means for long jobs |
 | `SEED_DB_PATH` | leave unset (image default `/data/seed_chain.db`) | Persistent volume; a fresh volume means no development data. The entry point repairs ownership only for this file name |
-| `SEED_SEARCH` | `none` unless SearXNG is deployed | — |
+| `SEED_SEARCH` / `SEED_TAVILY_API_KEY` | `tavily` + key, or `none` | Tavily is hosted, so no extra service; SearXNG is still supported |
 | `SEED_LOG_LEVEL` | `INFO` | — |
 | `SEED_PRICE_IN_PER_MTOK` / `SEED_PRICE_OUT_PER_MTOK` | Provider prices | Cost per job in traces |
 
@@ -197,7 +199,7 @@ The endpoint must stay open, so control spend rather than access:
 1. **Provider hard spending limit** on the dedicated key. This is the only absolute cap available
    today.
 2. **Existing per-job limits:**
-   - 300 calls per job;
+   - 120 calls per job (the maximum the server accepts);
    - the job timeout;
    - a 20,000-character prompt cap;
    - a queue capped at `4 × SEED_CONCURRENCY`, with a clear "server busy" error when full.
@@ -347,13 +349,13 @@ are deprecated in favour of its newer infrastructure-as-code, with legacy suppor
 | `RAILWAY_RUN_UID` | `0`: lets the entry point repair `/data`, then drop to 10001 |
 | `SEED_PROVIDER` | `openai` |
 | `SEED_BASE_URL` | the provider's `https://` base URL ending in `/v1` (never plain `http://`) |
-| `SEED_API_KEY` | the dedicated key with a provider-side hard spending limit (section 8) |
-| `SEED_MODEL` | the chosen model id |
+| `SEED_API_KEY` | key A, the dedicated application key with its own credit limit (§14) |
+| `SEED_MODEL` | `qwen/qwen3-14b` (default; may be left unset) |
 | `SEED_JSON_MODE` | `true` only if the provider supports `json_object` |
 | `SEED_CONCURRENCY` | 2–4, within the provider's rate limits |
 | `SEED_JOB_TIMEOUT_S` | from a measured real team job (section 7) |
 | `SEED_MAX_JOBS_PER_DAY` | `100` (the agreed global cap) |
-| `SEED_SEARCH` / `SEED_SEARCH_URL` | `none` / unset, unless a reachable SearXNG instance exists (`searxng` / its `https://` URL) |
+| `SEED_SEARCH` / `SEED_TAVILY_API_KEY` | `tavily` / the Tavily key (secret), or `none`. `searxng` + `SEED_SEARCH_URL` remains possible |
 
 Leave `SEED_TRANSPORT`, `SEED_HOST`, `SEED_DB_PATH` and `PORT` unset: the image and Railway set them.
 
@@ -366,3 +368,101 @@ Leave `SEED_TRANSPORT`, `SEED_HOST`, `SEED_DB_PATH` and `PORT` unset: the image 
 - reaching the endpoint from an outside network.
 
 Run `python scripts/mcp_smoke.py https://<domain>/mcp` after the first deploy.
+
+Before the first deploy, run `seed-chain-preflight --production` with the same variables. It
+makes no network call and prints no secret.
+
+## 14. OpenRouter keys and spending limits (proposed, not configured)
+
+Nothing below exists yet. No account, key or credit has been created or bought. The amounts
+are proposals awaiting explicit approval.
+
+| Key | Used by | Variable | Proposed credit limit |
+|---|---|---|---|
+| A: application | Every runtime role (planner, specialists, extractor, verifiers, writer) and the generalist baseline, on the server and in the evaluation team and baseline arms | `SEED_API_KEY` | **$4**, cumulative |
+| B: judge | Evaluation judges only (unsupported-claim and pairwise) | `SEED_JUDGE_API_KEY` | **$1**, cumulative |
+
+Dashboard steps (openrouter.ai, Settings → API Keys). Confirm the current screens before
+acting.
+
+1. Create key A, named for example `seed-chain-app`. Set its credit limit to $4, with no reset,
+   so the limit is cumulative.
+2. Create key B, named for example `seed-chain-judge`. Set its credit limit to $1, with no reset.
+3. In Credits, make sure **auto top-up or auto-recharge is off**, so the account balance is the
+   final ceiling.
+4. Put key A in the Railway service variables as `SEED_API_KEY`. Keep key B **only where
+   evaluations run**: the MCP server never calls a judge and does not need it.
+5. Never create or use a Management (provisioning) API key in this application. Never commit a
+   key, paste one into a prompt, or log one.
+
+Enforcement in code:
+
+- The judge never inherits `SEED_API_KEY` (`judge_from_env`).
+- The harness refuses a live judge whose key equals the team or baseline key.
+- The preflight flags a shared key.
+- A spent key fails with HTTP 402, reported as "insufficient credits or the key's credit limit is
+  reached". No substitute model or key is tried.
+
+**Tavily.** The free Researcher plan gives 1,000 API credits a month with no card. A basic search
+costs one credit; the adapter always uses basic depth and never asks for an LLM answer or raw page
+content. When credits run out, Tavily returns HTTP 432, and the job continues without search,
+with a recorded warning.
+
+## 15. Reproducible generation settings and per-job limits (MP8)
+
+These are mock-tested only. No OpenRouter request has been made, so none of the routing below is
+live-verified. The endpoint data comes from OpenRouter's public endpoint list for
+`qwen/qwen3-14b` and `google/gemini-3.8-flash`, read on 2026-11-28.
+
+**Intended settings for the primary experiment (Experiment A)**, with team and baseline identical:
+
+| Setting | Value | Sent as |
+|---|---|---|
+| Model | `qwen/qwen3-14b` | `model` |
+| Provider | the exact endpoint `deepinfra/fp8` (DeepInfra, fp8, 40,960 context, 16,384 max output) | `provider.order: ["deepinfra/fp8"]` |
+| Quantization | `fp8` | `provider.quantizations: ["fp8"]` |
+| Fallback | off | `provider.allow_fallbacks: false` |
+| Unsupported parameters | refuse instead of dropping | `provider.require_parameters: true` |
+| Reasoning | off | `reasoning: {"enabled": false}` |
+| Seed | 1234 | `seed` |
+| Output budget | 8,192 tokens | `max_tokens` |
+| Temperatures | per prompt, by design: baseline (`generalist_answer`) 0.3, specialists 0.2, planner, writer and revision 0.1, extractor, question writer, verifiers, comparer and checkers 0.0 | `temperature` |
+| Search | none: the evaluation refuses `SEED_SEARCH` other than `none` | — |
+
+The judge is `google/gemini-3.8-flash`, pinned to `google-ai-studio` with reasoning effort `low`,
+8,192 output tokens and the same seed, on its own key. It never inherits the application's key,
+routing, reasoning or budget.
+
+**What pinning does and does not guarantee:**
+
+- The request asks OpenRouter for one endpoint with no fallback.
+- A reply naming a different upstream provider (OpenRouter's `provider` field) is rejected.
+- A reply naming a model other than `qwen/qwen3-14b`, or its dated permaslug
+  `qwen/qwen3-14b-04-28`, is rejected.
+- Not checkable without a live call:
+  - whether OpenRouter honours the routing exactly;
+  - whether the reply's `provider` field is always present (when it is absent the call is
+    accepted and recorded with `response_provider: null`);
+  - whether the reply's `model` uses the plain id or the permaslug;
+  - whether replies expose the quantization. They do not appear to, so it is recorded only as
+    requested.
+- A seed makes sampling more repeatable on providers that honour it; it does not guarantee
+  identical outputs.
+- Do not claim a fully controlled model-build comparison until a live smoke test shows the
+  provider field and model id on real replies.
+
+**120 calls per job.**
+
+- The default is also the maximum: `SEED_MAX_CALLS_PER_JOB` above 120 is a startup error.
+- A team job spends three calls per verified claim (question writer, blind verifier, comparer)
+  plus planning, extraction, specialists and writing. A mock job with 7 claims made 38 calls; at
+  the former 40-claim cap, verification alone would have needed about 120, so MP9 lowered
+  `SEED_MAX_CLAIMS` to 24 and made startup refuse limits whose first verification pass
+  (8 + 2 x tasks + 3 x claims = 92 by default) exceeds the call budget.
+- The team then stops and the answer discloses the baseline instead (`fallback`), which is
+  recorded in the result.
+- Measure real call counts on the first approved job. Lowering `SEED_MAX_CLAIMS` reduces calls.
+
+**This is not spending protection.** It bounds the calls a single job can make. The only hard
+ceiling is the OpenRouter per-key credit limit with auto-recharge off (§14). That must be
+configured before any live test or public deployment, and it has not been configured.

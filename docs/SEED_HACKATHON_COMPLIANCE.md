@@ -84,7 +84,7 @@ the laptop, via the evaluation harness, **not** via the MCP server).
 | 5. No permission errors when judges call tools | The container binds `0.0.0.0` (`SEED_HOST`), so the SDK's localhost-only Host/Origin check (421/403) is off; local development keeps `127.0.0.1`. The 421 case is reproduced and the `0.0.0.0` case passes in `tests/test_http.py`. No auth anywhere. | `Dockerfile`; `server.py` `create_http_app`; `tests/test_http.py` | NOT VERIFIED | Re-verify on the public URL with a client that sends no headers. |
 | 6. Streamable HTTP transport | `--transport streamable-http` at `/mcp`, **stateless** (`stateless_http=True`) with **plain JSON responses** (`json_response=True`); GET `/mcp` returns 405, since no event stream is needed. | `server.py:127,140`; E3 | COMPLIANT | Re-verify through the public proxy (no SSE buffering). |
 | 7. Every tool works and returns a clear result or error | All three work with the mock provider over HTTP. Errors are clear strings. Domain errors come back as `{"error": ...}` with `isError: false`. No real model has ever been called through the MCP server. | `server.py:67-99`; `tests/test_server.py`; E3, E8 | PARTIALLY COMPLIANT | One end-to-end real-model run through the server; optionally raise `ToolError` so domain errors set `isError: true`. |
-| 8. No crashing or hanging | Per-call timeout, bounded retries, 300-call job budget, 900 s job timeout, bounded queue, crash → generic `internal error (<Type>)`. Not load-tested. The measured local Qwen3:4B team run (2,821.8 s) would hit the 900 s job timeout (fails cleanly, does not hang). | `server.py:52-65`; `provider.py`; `tests/test_server.py:85-102`; E6 | PARTIALLY COMPLIANT | Measure team-job time on the chosen hosted model and set `SEED_JOB_TIMEOUT_S`; concurrent-job smoke test on the public URL. |
+| 8. No crashing or hanging | Per-call timeout, bounded retries, 120-call job budget (maximum), rejection of empty or truncated replies, 900 s job timeout, bounded queue, crash → generic `internal error (<Type>)`. Not load-tested. The measured local Qwen3:4B team run (2,821.8 s) would hit the 900 s job timeout (fails cleanly, does not hang). | `server.py:52-65`; `provider.py`; `tests/test_server.py:85-102`; E6 | PARTIALLY COMPLIANT | Measure team-job time on the chosen hosted model and set `SEED_JOB_TIMEOUT_S`; concurrent-job smoke test on the public URL. |
 | 9. Tools over ~30 s return a job ID immediately | `solve`/`baseline` create the job and return; the pipeline runs in a background task. Holds only while `SEED_SOLVE_WAIT_S` < 30 (default 0). | `server.py:67-80`; E3, E6 | COMPLIANT | Keep `SEED_SOLVE_WAIT_S=0` in production. |
 | 10. Second tool checks status and retrieves results | `trace(job_id)` returns status, timestamps, error, stage events and the full result. Works across sessions and restarts. | `server.py:95-99`; `store.py:87-113`; E3 | COMPLIANT | — |
 | Must not depend on localhost, laptop, college Wi-Fi, VPN or temporary tunnels | The only real-model configuration is `SEED_BASE_URL=http://localhost:11434/v1`. | `.env` (git-ignored); `docs/REAL_MODEL_SMOKE_TEST.md` | NOT IMPLEMENTED | Hosted model API + always-on cloud host. |
@@ -150,7 +150,7 @@ failed-job traces, queued state, payload size) and in deployment, not in the too
 | No IP or country blocking | None in the app; platform or WAF settings unknown. | — | NOT VERIFIED | Check the chosen platform's defaults. |
 | Upstream model credentials stay server-side | `SecretStr`, sent only as `Authorization` to the configured base URL. Error text carries only HTTP status or exception type. The key is never in traces. A fallback key is never sent to a different base URL. | `config.py:14,72-73`; `provider.py:89-141`; `tests/test_security.py:84`; `tests/test_server.py:85-93` | COMPLIANT | Store the key in the platform's secret store, never in the image. |
 | Input size limits | 20,000-character prompt; HTTP request body capped at `SEED_MAX_REQUEST_BYTES` (default 262,144 bytes, HTTP 413 above it); `job_id` 10–64 characters. | `server.py` `start`/`trace`/`create_http_app`; `config.py`; `tests/test_http.py` | COMPLIANT | — |
-| Job execution budgets | 300 calls per job, 6 tasks, 40 claims, 1 communication round, 2 revisions, per-call and per-job timeouts. | `config.py:24-39` | COMPLIANT | — |
+| Job execution budgets | 120 calls per job (maximum), 6 tasks, 24 claims (first verification pass 92 calls, checked at startup), 1 communication round, 2 revisions, per-call and per-job timeouts. | `config.py:24-39` | COMPLIANT | — |
 | Global spend cap (no-auth endpoint) | `SEED_MAX_JOBS_PER_DAY` (default 100, persistent, per UTC day, atomic) bounds daily model calls to jobs × `SEED_MAX_CALLS_PER_JOB`. A provider-side hard limit is still needed: anyone can use up the daily quota. | `store.py` `create`; `server.py` `start` | PARTIALLY COMPLIANT | Set a hard spending limit on the provider account (external configuration). |
 | Queue capacity | `4 × SEED_CONCURRENCY` jobs in the process. | `server.py:72-73`; `tests/test_security.py:94`; E6 | COMPLIANT | — |
 | Concurrency limits | One setting bounds both concurrent jobs and model calls per job (up to `concurrency²` calls in flight). With `1`, a baseline waits behind a long solve. | `server.py:36-46` | PARTIALLY COMPLIANT | Production `SEED_CONCURRENCY` ≥ 2, sized to the provider's rate limit. |
@@ -162,11 +162,19 @@ failed-job traces, queued state, payload size) and in deployment, not in the too
 
 ## 5. Model hosting
 
+> **Update 2026-11-28 (branch `hosted-provider-integration`):** the defaults now target OpenRouter
+> (`https://openrouter.ai/api/v1`, `qwen/qwen3-14b` for every runtime role and the baseline). The
+> evaluation judge is `google/gemini-3.8-flash` on its own key, `SEED_JUDGE_API_KEY`. Tavily web
+> search was added (`SEED_SEARCH=tavily`), and `seed-chain-preflight` is an offline configuration
+> check. **Implemented and mock-tested only.** No OpenRouter or Tavily request has been made, no
+> key exists, and the rows below stay NOT VERIFIED for live use. See
+> `docs/MP6_PROVIDER_INTEGRATION_REPORT.md`.
+
 | Requirement | Current implementation | Evidence in code | Status | Required action |
 |---|---|---|---|---|
 | Model reachable from a public server | Development only: Ollama + Qwen3:4B at `http://localhost:11434/v1`. | `.env` (ignored); `docs/REAL_MODEL_SMOKE_TEST.md` | NOT IMPLEMENTED | Option A below. |
 | Provider abstraction supports a hosted OpenAI-compatible API | `OpenAICompatibleProvider`: `POST {SEED_BASE_URL}/chat/completions`, bearer key, optional `response_format=json_object`, usage parsing. | `provider.py:69-141`; `config.py` | COMPLIANT | — |
-| Hosted provider tested | No hosted provider has been called (no paid calls allowed). | — | NOT VERIFIED | One owner-approved test job on the chosen model. |
+| Hosted provider tested | OpenRouter adapter behaviour is mock-tested (`tests/test_hosted_providers.py`); no live OpenRouter call has been made. | — | NOT VERIFIED | One owner-approved test job on `qwen/qwen3-14b` with key A. |
 | Model hosted in the same cloud (Option B) | None. | — | NOT IMPLEMENTED | Not recommended (see the deployment plan). |
 | Model capacity for the pipeline | Qwen3:4B on the laptop: 4,096-token context, ~17 tokens/s, JSON retries on planner and extractor, a 2,821.8 s team job. | `docs/REAL_MODEL_SMOKE_TEST.md` | NOT VERIFIED | Pick a model with a larger context window and reliable JSON output; measure one job. |
 

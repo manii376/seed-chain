@@ -37,7 +37,15 @@ class RevisionOutput(Wrapper):
 
 class PairwiseVerdict(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    winner: Literal["A", "B", "tie"]
+    winner: Literal["1", "2", "tie"]  # neutral labels: A, B and C already name experiment arms
+    reason: str
+
+
+class SelectorVerdict(BaseModel):
+    """Arm C's self-consistency choice: a candidate number, never new text."""
+
+    model_config = ConfigDict(extra="forbid")
+    selected: int
     reason: str
 
 
@@ -59,7 +67,8 @@ class Usage(BaseModel):
     """Token totals are sums of what the provider reported. When `calls_without_usage` > 0 some
     calls reported no counts, so the totals are lower bounds, not measurements."""
 
-    calls: int = 0
+    calls: int = 0  # logical calls (one per prompt sent; JSON re-asks included)
+    provider_request_attempts: int = 0  # outbound model HTTP attempts: what the job cap counts
     prompt_tokens: int = 0
     completion_tokens: int = 0
     by_agent: dict[str, int] = Field(default_factory=dict)
