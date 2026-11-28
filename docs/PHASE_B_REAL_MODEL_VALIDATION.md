@@ -59,7 +59,7 @@ Secrets stay in the environment or `.env` (git-ignored). Nothing in this phase r
 
 ## 5. Real-model runs
 
-Two runs completed: **R1** (the full pipeline through the `Pipeline` API) and **R2** (a full `solve` job over MCP).
+Five runs completed. First, **R1** (the full pipeline through the `Pipeline` API) and **R2** (a full `solve` job over MCP); then, in the completion run, **R3–R5** over MCP (below).
 
 Prompts:
 - **calculation (R1):** "Pens cost 3 USD each. Ana buys 4 pens and pays with a 20 USD note. How much change does she get?" (expected: 8 USD).
@@ -80,10 +80,32 @@ Prompts:
 | Final answer | `20 USD [C3]` + `Assumption: pens_cost * pens_quantity` | Au and Ag [C1]; gold's atomic number 79 [C2]; an IUPAC sentence [C3]; "Au, Ag" [C6]; assumptions incl. "gold has the higher atomic number" (twice) |
 | Correct? | **No**: the change (8 USD) is not stated. "20 USD" is a true but context-free claim that a reader may misread | **Partly**: symbols and 79 correct; the comparison is only an assumption |
 
-**Not run:**
-- The **incomplete-information task**, **calculation over MCP** and **`baseline` over MCP**.
-- The MCP run was stopped by Claude Code's memory guard ("system is running low on memory") during the second job; about 2 GB of RAM was free with both models loaded. The interrupted job left no result.
-- Re-running needs more free memory (or the script run in an ordinary terminal), and the user's go-ahead.
+### Completion run: R3–R5 over MCP
+
+Run after the user freed memory, **one job at a time**. Each job got a fresh local server with the R2 settings (`scripts/live_smoke.py`), and the models were unloaded between jobs. Free RAM was sampled every 15 s into `results/phase_b/*_memory.log`. No memory-guard stop occurred. R1 and R2 files were not changed.
+
+Prompts:
+- **calculation (R3):** the R1 pens prompt (expected 8 USD).
+- **incomplete (R4):** "My train leaves at 14:20 and goes to Lyon. At what time will I arrive?" (no arrival time can be supported).
+- **baseline (R5):** the R2 factual prompt, single agent.
+
+| | R3 `solve` calculation | R4 `solve` incomplete | R5 `baseline` factual |
+|---|---|---|---|
+| Job status / outcome | `completed` / `completed` | `completed` / `completed` | `completed` |
+| Model calls | 66, all `ok` | 31, all `ok` | 1 (`generalist_answer`) |
+| Models (requested → reported) | team `llama3.2:3b` → `llama3.2:3b`; verifier `qwen3:4b` → `qwen3:4b` | same | `llama3.2:3b` → `llama3.2:3b` |
+| Tokens (provider-reported) | 47,818; 0 calls without usage | 19,338; 0 without usage | 690 |
+| Cost | unknown (`null`) | unknown (`null`) | unknown (`null`) |
+| Wall time | 842 s | 231 s | 10 s |
+| Free RAM: start / minimum / end | 4.07 / **1.69** / 3.52 GB | 4.50 / 2.78 / 3.42 GB | 4.66 / 3.42 / 3.42 GB |
+| Stages | all completed except `leak_check` failed, then verbatim | all completed except `leak_check` failed, then verbatim | n/a |
+| Final answer | `20 USD [C3] 20 USD [C6]`; assumptions `pens_cost * pens_quantity`, `4`, `0` | answer section empty; assumptions: arrival time unknown, leaves 14:20, "The train travels for 160 minutes."; 2 open GAPs (distance, duration) | correct: Au and Ag, gold higher, plus caveats |
+| Correct? | **No** (8 USD not stated; see finding 7) | **Partly**: no arrival time was invented, but a fabricated 160-minute duration appears as an assumption (finding 8) | **Yes** |
+
+What R3–R5 add:
+- **R3, calculation (draft "Ana gets $2", wrong; not shipped).** The writer's "She gets 16 USD in change." was removed by the number check. Every reply named its requested model. `prior_answer_reached_reviser` is now reported correctly: `true` only for C9, whose revision was shown a verifier answer.
+- **R4, incomplete (draft fabricated "17:05"; not shipped).** The team published no arrival time. Its uncertainty is explicit, as assumptions and two open GAPs.
+- **R5, baseline over MCP.** Works as a single real call. On this one prompt it gave the correct, complete answer in 10 s, against the team's 22 minutes with the comparison only as an assumption (R2). This is an observation, not a comparison: one prompt, one run, no judge. The formal comparison is MP23.
 
 ### Trace reconstruction (R2, MCP)
 
@@ -140,7 +162,17 @@ R1 recorded every blind-verifier request (`inputs_sent.verifier`), and the live 
    - The leak checker rejected an exact claim copy, and answered only 1 of 8 sentences (R2).
 4. **The claim cap has no specialist share.** In R1 the draft's six claims filled `max_claims=6`, and both specialists' claims were dropped ("claim cap reached"). With the default of 24 this is less likely, but still possible.
 5. **Latency.** `qwen3:4b` thinking dominates (R1: 395 s of 566 s). A full real job takes 10–22 minutes on this laptop, against 9–15 s for one direct call.
-6. **The verbatim finalizer was used in both runs**, after writer and leak-checker failures. It kept approved work. In R2 it wrote a sentence the small leak checker had (wrongly) rejected, because the sentence is the claim's exact text. This is the Phase A design: exact text needs no model check.
+6. **The verbatim finalizer was used in every team run (R1–R4)**, after writer and leak-checker failures. It kept approved work. In R2 it wrote a sentence the small leak checker had (wrongly) rejected, because the sentence is the claim's exact text. This is the Phase A design: exact text needs no model check.
+7. **A false conflict vetoed a verified correct answer (R3, C9).**
+   - Revision turned "2 USD" into "1 USD" and then into the correct "8 USD". The deterministic recomputation passed (`20 - 3 * 4 = 8`), and the blind verifier (qwen3:4b) agreed.
+   - In the last round, the 3B consistency checker flagged a conflict that does not exist ("Cannot be true that pens cost 20 USD and 8 USD simultaneously").
+   - The decision table ranks a conflict above a numeric pass, so C9 was rejected at the revision limit.
+   - This is the code doing what it is designed to do, with a misfiring judge. **Not changed in MP22.** Recommendation for MP23 (needs approval): let a numeric pass outrank a checker conflict that names no number, or require conflicts to cite the contradicting values.
+8. **Unverifiable claims are written as assumptions (R4, C3).**
+   - "The train travels for 160 minutes." was invented: no input supports it, and the blind verifier answered `unknown`.
+   - The decision table turns an unconfirmed claim into a labelled assumption, so it appears in the Assumptions section. It carries no "Assumption:" prefix in its own text.
+   - This is the Phase A design (principle 3: "an explicitly labelled assumption"), and it is not hidden. But it lets a fabricated number reach the output, under "Assumptions". Recommendation for MP23 (needs approval): drop, rather than downgrade, unverifiable claims that state a number not present in the request.
+9. **Memory.** A team job with both models loaded drops free RAM by about 2.4 GB (R3: 4.07 → 1.69 GB). Running one job at a time with nothing else open completed all three jobs; the earlier attempt (about 2 GB free at the start) was stopped by the memory guard.
 
 ## 6. Failure tests [MOCK]
 
@@ -167,7 +199,10 @@ ruff check .  &&  ruff format --check .                          # clean
 SEED_LIVE_OLLAMA=1 pytest -p no:cacheprovider -q -s tests/test_live_ollama.py   # [REAL] 1 passed, 566 s
 SEED_TEST_DOCKER=1 pytest -p no:cacheprovider -q tests/test_container.py        # 6 passed
 docker run -e SEED_PROVIDER=mock ... ; python scripts/mcp_smoke.py <url> --solve # OK [MOCK]
-python scripts/live_smoke.py http://127.0.0.1:8766/mcp --baseline              # [REAL] factual completed; stopped by memory guard
+python scripts/live_smoke.py http://127.0.0.1:8766/mcp --baseline              # [REAL] factual completed (R2); then stopped by memory guard
+python scripts/live_smoke.py <url> --only calculation                             # [REAL] R3 completed
+python scripts/live_smoke.py <url> --only incomplete                              # [REAL] R4 completed
+python scripts/live_smoke.py <url> --only none --baseline                         # [REAL] R5 completed (baseline only)
 ```
 
 - The 8 skips are environment-only:
@@ -210,11 +245,13 @@ The reviewer confirmed:
 
 ## 9. Known limitations
 
-- **Real-model evidence is two runs, on two prompts, with 3B–4B local models.** It shows the pipeline works on real output. It says nothing about quality at scale, or with larger or hosted models.
-- **Not run on real models:**
-  - the incomplete-information prompt;
-  - `baseline` and the calculation prompt over MCP (memory);
-  - any hosted provider (no key, no approval).
+- **Real-model evidence is five runs (four team runs, one baseline), on three prompts, with 3B–4B local models.** It shows the pipeline and every protection work on real output. It says nothing about quality at scale, or with larger or hosted models.
+- **Answer quality was poor:**
+  - calculation wrong twice (R1, R3);
+  - factual partly right (R2);
+  - incomplete-information honest about the missing time, but with a fabricated duration under assumptions (R4).
+  These problems are documented; no prompt was tuned.
+- **Not run:** any hosted provider (no key, no approval).
 - **Model identity** is the model name the server reports.
 - **Independence** of the verifier is not proven (L8); the flags in the trace only make it visible. The comparer that turns the blind answer into a verdict runs on the team's model.
 - **Small judges misfire** (question writer, comparer, consistency and leak checkers on a 3B model). The protections stop unapproved text, but they cannot make a weak approval correct.
