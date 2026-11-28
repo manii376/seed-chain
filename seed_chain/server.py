@@ -78,6 +78,12 @@ class JobService:
     ) -> None:
         self.s = settings
         self.provider = provider or make_provider(settings.model, settings.max_retries)
+        # the blind verifier's own model, if configured (it shares the job's request budget)
+        self.verifier: Provider | None = (
+            make_provider(settings.verifier_model, settings.max_retries)
+            if settings.verifier_model is not None
+            else None
+        )
         self.search = search or make_search(
             settings.search, settings.search_url, settings.search_api_key
         )
@@ -97,6 +103,9 @@ class JobService:
             max_calls=self.s.max_calls_per_job,
             max_retries=self.s.max_retries,
             concurrency=self.s.concurrency,
+            overrides={"blind_verifier": (self.verifier, self.s.verifier_model)}
+            if self.verifier is not None and self.s.verifier_model is not None
+            else None,
         )
         return Pipeline(
             runner,

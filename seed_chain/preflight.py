@@ -97,6 +97,8 @@ def check(production: bool = False, require_search: bool = False) -> Report:
     rep.lines.append("Runtime roles (MCP server: solve and baseline), all on SEED_*:")
     rep.lines.append("  " + ", ".join(roles))
     _check_model(rep, "runtime", "SEED_", s.model, production)
+    if s.verifier_model is not None:  # MCP server: the blind verifier on its own model
+        _check_model(rep, "verifier", "SEED_VERIFIER_", s.verifier_model, production)
     rep.lines.append("Evaluation arms (seed-chain-eval):")
     _check_model(rep, "team", "SEED_TEAM_", team, production)
     _check_model(rep, "baseline", "SEED_BASELINE_", baseline, production)

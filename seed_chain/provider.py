@@ -10,7 +10,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any, Protocol, TypeVar
 
 import httpx
@@ -334,6 +334,10 @@ class OpenAICompatibleProvider:
         return c
 
 
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
 def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
@@ -454,10 +458,17 @@ class Runner:
         on_call: CallHook | None = None,
         guard: Any = None,
         ledger: Any = None,
+        overrides: dict[str, tuple[Provider, ModelConfig]] | None = None,
     ) -> None:
         self._sem = asyncio.Semaphore(max(1, concurrency))
         self.provider = provider
         self.cfg = cfg
+        # per-agent model (e.g. blind_verifier on another model family): same job budget, same
+        # call log; each call records the model it requested and the model the reply names
+        self.overrides = dict(overrides or {})
+        for agent, (p, c) in self.overrides.items():
+            if getattr(p, "cfg", c).model != c.model:
+                raise ValueError(f"override for {agent}: provider model differs from its config")
         self.max_calls = max_calls  # request attempts, not logical calls
         # attempts held back from ordinary work (the team's finalization reserve): while set,
         # no call may take the attempt count above max_calls - reserve, retries included
@@ -486,8 +497,8 @@ class Runner:
         held = f" ({self.reserve} held back for final writing)" if self.reserve else ""
         return f"request-attempt budget of {self.max_calls} exhausted{during}{held}"
 
-    def _check_guard(self, rec: dict[str, Any]) -> str | None:
-        why = self.guard.check(self.cfg, rec) if self.guard is not None else None
+    def _check_guard(self, rec: dict[str, Any], cfg: ModelConfig | None = None) -> str | None:
+        why = self.guard.check(cfg or self.cfg, rec) if self.guard is not None else None
         if why:
             self.halted = why
         return why
@@ -517,6 +528,7 @@ class Runner:
         if self._cap_reached():
             raise BudgetExceeded(self._cap_message())
         sent = 0
+        provider, cfg = self.overrides.get(name, (self.provider, self.cfg))
         lcid = f"{self.runner_id}:{self.usage.calls + 1}"
         aids: list[str] = []  # this logical call's attempt ids, in order
         pending: dict[str, str] = {}  # the attempt awaiting its transport outcome
@@ -528,7 +540,7 @@ class Runner:
             aid = None
             if self.ledger is not None:  # durable before the counter moves and before dispatch
                 aid = self.ledger.reserve(agent=name, logical_call_id=lcid, retry_index=sent,
-                                          model=self.cfg.model)  # fmt: skip
+                                          model=cfg.model)  # fmt: skip
             self.usage.provider_request_attempts += 1
             sent += 1
             if aid is not None:
@@ -546,7 +558,7 @@ class Runner:
             self.usage.provider_request_attempts += 1
             if self.ledger is not None:
                 aid = self.ledger.reserve(agent=name, logical_call_id=lcid, retry_index=0,
-                                          model=self.cfg.model)  # fmt: skip
+                                          model=cfg.model)  # fmt: skip
                 self.ledger.dispatch(aid)
                 self.ledger.finish(aid, outcome, recorded_after_the_fact=True)
                 aids.append(aid)
@@ -556,8 +568,8 @@ class Runner:
             name=name,
             system=p.system,
             user=p.render(variables) + extra,
-            temperature=p.temperature if self.cfg.temperature is None else self.cfg.temperature,
-            max_tokens=self.cfg.max_tokens,
+            temperature=p.temperature if cfg.temperature is None else cfg.temperature,
+            max_tokens=cfg.max_tokens,
             json_mode=json_mode,
             variables=variables,
             seed=seed,
@@ -567,13 +579,16 @@ class Runner:
         self.usage.calls += 1
         self.usage.by_agent[name] = self.usage.by_agent.get(name, 0) + 1
         rec: dict[str, Any] = {"seq": self.usage.calls, "agent": name, "attempt": attempt,
-                               "model": self.cfg.model, "json_mode": json_mode,
-                               "seed": seed if seed is not None else self.cfg.seed,
+                               "model": cfg.model, "json_mode": json_mode,
+                               "seed": seed if seed is not None else cfg.seed,
                                "logical_call_id": lcid, "attempt_ids": aids}  # fmt: skip
         async with self._sem:
             t0 = time.perf_counter()  # provider time only, not the wait for a concurrency slot
+            rec["started_at"] = _utc_now()  # finished = started_at + latency_s
+            if cfg is not self.cfg:  # an overridden agent: name its provider on the record
+                rec["provider"] = cfg.provider
             try:
-                c = await self.provider.complete(req)
+                c = await provider.complete(req)
             except (ProviderError, BudgetExceeded) as e:
                 capped = isinstance(e, BudgetExceeded)
                 if not sent and not capped:
@@ -589,7 +604,7 @@ class Runner:
                                cost_reported=None)  # fmt: skip
                 rec["transport_attempts"] = e.attempts
                 rec["request_attempts"] = sent if (sent or capped) else 1
-                self._check_guard(rec)  # recorded; a failed call never verifies anything
+                self._check_guard(rec, cfg)  # recorded; a failed call never verifies anything
                 self._settle(rec, "budget_exhausted" if capped else "provider_error", str(e))
                 raise
             if not sent:
@@ -597,7 +612,7 @@ class Runner:
             rec["latency_s"] = round(time.perf_counter() - t0, 3)
         self._record(rec, c)
         rec["request_attempts"] = sent or 1
-        if why := self._check_guard(rec):
+        if why := self._check_guard(rec, cfg):
             self._settle(rec, "identity_unverified", why)
             raise IdentityUnverified(f"{name}: {why}")
         log.debug("call %s ok (%d+%d tokens)", name, c.prompt_tokens, c.completion_tokens)
@@ -634,10 +649,17 @@ class Runner:
         return text.strip()
 
     async def json(
-        self, name: str, variables: dict[str, str], model: type[M], max_attempts: int | None = None
+        self,
+        name: str,
+        variables: dict[str, str],
+        model: type[M],
+        max_attempts: int | None = None,
+        record: dict[str, Any] | None = None,
     ) -> M:
         """Call and validate; on invalid output re-ask with the error. At most `max_attempts`
-        logical calls (default max_retries + 1); every re-ask is another request attempt."""
+        logical calls (default max_retries + 1); every re-ask is another request attempt.
+        `record`, if given, receives the call record of the call whose reply was used (its
+        requested and reported model, usage, timing)."""
         extra = ""
         error = ""
         tries = self.max_retries + 1 if max_attempts is None else max(1, max_attempts)
@@ -654,6 +676,8 @@ class Runner:
                 )
                 continue
             self._settle(rec, "ok")
+            if record is not None:
+                record.update(rec)
             return out
         raise ProviderError(
             f"{name}: invalid JSON after {tries} attempts ({error})", attempts=tries
@@ -664,6 +688,8 @@ class Runner:
         reported no token counts."""
         if self.cfg.price_in_per_mtok is None or self.cfg.price_out_per_mtok is None:
             return None
+        if any(c["model"] != self.cfg.model for c in self.usage.call_log):
+            return None  # another model's calls have their own (unconfigured here) prices
         if self.usage.calls_without_usage:
             return None
         return (

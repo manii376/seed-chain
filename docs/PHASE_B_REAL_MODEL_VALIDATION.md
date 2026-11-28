@@ -1,0 +1,221 @@
+# Phase B (MP22): real-model integration and validation
+
+Branch `phase-b-real-model-validation`, from `origin/main` `d3a27a5` (the Phase A merge). PR #9
+is not touched. **No paid API call was made:** every real inference below ran on a local Ollama
+server on the development laptop.
+
+Evidence is labelled throughout:
+- **[REAL]**: a real model produced the output, and the reply named the model that answered.
+- **[MOCK]**: offline. The mock provider, or the real HTTP adapter over an `httpx.MockTransport` with canned replies.
+
+## 1. Architecture: what changed
+
+- **Before:** one `Runner` per job sent every agent's calls to one model. Each call record already kept the requested `model` and the reply's `response_model`, rejected a reply that named another model (`ModelMismatch`), recorded missing usage as unknown, and stored only the size of any thinking text.
+- **After (small, opt-in, no new provider abstraction):**
+  - **Per-agent model.** `Runner(overrides={"blind_verifier": (provider, cfg)})` sends the blind verifier's calls to its own model. The overridden calls share the job's request budget, finalization reserve, concurrency limit and call log. Identity checks use the override's own config.
+  - **Configuration.** `SEED_VERIFIER_MODEL` and the other `SEED_VERIFIER_*` settings are read through the existing `model_from_env`. Setting `SEED_VERIFIER_BASE_URL` at all drops `SEED_API_KEY` for the verifier. The verifier never inherits the team's OpenRouter pins or reasoning setting. `seed-chain-preflight` checks the verifier like any other model. The MCP server wires this; the evaluation harness does not use it.
+  - **Call records.** Each record gains `started_at` (UTC; finish = `started_at + latency_s`). An overridden call also records its `provider`.
+  - **Verify events.** Each gains `verifier = {call, same_model_as_author, prior_answer_reached_reviser}`.
+    - `call` is the `logical_call_id` of the verifier's call record, which holds the requested and reported model, usage and timing.
+    - `same_model_as_author` compares the model the reply *named* with the team model (Ollama `:latest` aliases match); it is `null` when the reply named no model.
+    - `prior_answer_reached_reviser` is `true` only once a revision of the claim was actually shown a blind verifier's answer.
+  - **Cost.** `estimated_cost_usd` is `null` when any call ran on a model other than the priced team model.
+- **Unchanged:** MCP tools, inputs and paging, the result keys and every Phase A protection.
+  - The standard mock trace grew past the 40 KB default trace budget (39,857 → about 42 KB), so `trace` now pages it. The paging behaviour itself is unchanged.
+  - One test that asserted the mock fixture fits in 40 KB now uses an explicit 60 KB limit.
+
+## 2. Providers
+
+| Provider | Status |
+|---|---|
+| OpenAI-compatible HTTP (`SEED_PROVIDER=openai`): Ollama, vLLM, OpenRouter... | Existing adapter. **[REAL] exercised: Ollama 0.40.16** at `http://localhost:11434/v1`, models `llama3.2:3b` and `qwen3:4b` |
+| OpenRouter (hosted, paid) | Existing, with routing pins. **Not exercised:** no key configured, and paid use is not approved |
+| Mock (`SEED_PROVIDER=mock`) | Existing, offline |
+
+Discovery results:
+- Ollama was installed and reachable, and both models answered a test call. Each reply named its own model (`llama3.2:3b`, `qwen3:4b`) and reported usage.
+- No hosted provider key exists in `.env` or the environment (`SEED_API_KEY` is empty), so **no paid call was possible or attempted**.
+
+## 3. Setup (local, free)
+
+```
+SEED_PROVIDER=openai
+SEED_BASE_URL=http://localhost:11434/v1
+SEED_API_KEY=                    # empty: Ollama needs none
+SEED_MODEL=llama3.2:3b           # the team (and baseline)
+SEED_VERIFIER_MODEL=qwen3:4b     # optional: the blind verifier on another model family
+SEED_VERIFIER_MAX_TOKENS=4000    # qwen3 "thinks" before answering
+SEED_MAX_TASKS=2  SEED_MAX_CLAIMS=10  SEED_CONCURRENCY=1  SEED_MAX_RETRIES=1
+SEED_TIMEOUT_S=600  SEED_JOB_TIMEOUT_S=3600
+```
+
+Secrets stay in the environment or `.env` (git-ignored). Nothing in this phase reads, prints or stores a key. The results files contain prompts, model outputs and usage, not keys.
+
+## 4. Model identity
+
+- Every call record keeps `model` (requested) and `response_model` (what the reply named). A reply naming another model is refused (`ModelMismatch`) and recorded with the model it named, and its content is not used. **[MOCK]** `test_e2e_substituted_model_*` checks this for all calls and for verifier-only substitution.
+- **[REAL]** In both real runs, every successful call's `response_model` equals its requested model: `llama3.2:3b` for every team role, and `qwen3:4b` for `blind_verifier`.
+- **Limit:** Ollama reports the model *name* it served. Like any OpenAI-compatible server, it gives no stronger proof of the weights used.
+
+## 5. Real-model runs
+
+Two runs completed: **R1** (the full pipeline through the `Pipeline` API) and **R2** (a full `solve` job over MCP).
+
+Prompts:
+- **calculation (R1):** "Pens cost 3 USD each. Ana buys 4 pens and pays with a 20 USD note. How much change does she get?" (expected: 8 USD).
+- **factual (R2):** "Give the chemical symbols of gold and of silver, and say which of the two elements has the higher atomic number." (expected: Au, Ag; gold, 79 > 47).
+
+| | R1 `tests/test_live_ollama.py` | R2 `scripts/live_smoke.py` over MCP (Streamable HTTP, local server) |
+|---|---|---|
+| Models | team `llama3.2:3b`, verifier `qwen3:4b` | same |
+| Settings | 2 tasks, 6 claims, concurrency 1, 1 retry | 2 tasks, 10 claims, concurrency 1, 1 retry |
+| Job status / outcome | completed / `completed` | MCP job `completed` / `completed` |
+| Stages | all completed except `leak_check` failed, then verbatim | all completed except `write` and `leak_check` failed, then verbatim |
+| Model calls | 45, all `ok` | 51: 48 `ok`, 3 `invalid_json` (writer ×2, leak checker ×1) |
+| Tokens (provider-reported) | 32,398; 0 calls without usage | 39,230; 0 calls without usage |
+| Cost | unknown (no prices for local models: `null`, not 0) | unknown (`null`) |
+| Wall time | 566 s | 1,334 s |
+| Verifier share of provider time | 395 s of 566 s | most of 1,328 s |
+| Claims | 1 accepted, 1 assumption, 4 rejected | 4 accepted, 4 assumption, 1 rejected |
+| Final answer | `20 USD [C3]` + `Assumption: pens_cost * pens_quantity` | Au and Ag [C1]; gold's atomic number 79 [C2]; an IUPAC sentence [C3]; "Au, Ag" [C6]; assumptions incl. "gold has the higher atomic number" (twice) |
+| Correct? | **No**: the change (8 USD) is not stated. "20 USD" is a true but context-free claim that a reader may misread | **Partly**: symbols and 79 correct; the comparison is only an assumption |
+
+**Not run:**
+- The **incomplete-information task**, **calculation over MCP** and **`baseline` over MCP**.
+- The MCP run was stopped by Claude Code's memory guard ("system is running low on memory") during the second job; about 2 GB of RAM was free with both models loaded. The interrupted job left no result.
+- Re-running needs more free memory (or the script run in an ordinary terminal), and the user's go-ahead.
+
+### Trace reconstruction (R2, MCP)
+
+Every step can be followed from the trace alone (`results/phase_b/20261128T145107Z_solve_factual.json`):
+
+- **Prompt:**
+  - Plan: T1 "Get the chemical symbols of gold and silver"; T2 "Compare the atomic numbers", depending on T1.
+  - Generalist draft (correct).
+- **Claims:**
+  - The extractor admitted C1–C5 from the draft.
+  - Specialist T1 admitted C6–C8; specialist T2 admitted C9.
+  - T1's gap went to the lead and came back UNKNOWN, so it stayed open.
+- **Blind verification:** each claim had a neutral question and a `qwen3:4b` answer. The questions were often off target, and the comparer (on the team's 3B model) misjudged:
+  - C2, "Gold has the higher atomic number.", was asked "What is the atomic number of gold?"; the answer 79 does not test the comparison, yet the comparer said "agree";
+  - C3 (the IUPAC sentence) was accepted on an answer that does not support it.
+- **Consistency and revision:**
+  - The 3B consistency checker flagged C2, C7, C8 and C9 as conflicting. No real conflict existed.
+  - C2 was revised to "Gold has the atomic number 79.", re-verified (`prior_answer_reached_reviser: true`) and accepted.
+  - C7's revision returned unchanged text, so C7 was rejected.
+  - C8 and C9 were revised to "Assumption: gold has the higher atomic number."
+- **Writer:**
+  - The writer returned invalid JSON twice, so the claim-per-sentence writer took over.
+  - The leak checker answered for one sentence only. It rejected C1's exact text as "adds information", and left the other sentences unanswered.
+  - With nothing surviving, the verbatim finalizer wrote the accepted claims (answer section) and the assumption claims (assumptions section).
+- **Final answer:** every sentence cites only accepted claims (answer) or assumption claims (assumptions).
+
+R1 (calculation) can be followed the same way. Its file also records every agent's inputs as sent. The generalist draft said "Ana gets $2", which is wrong, and it was **not** shipped. The writer's "She gets 3 USD change." was removed by the number check ("3" is not in the cited claim).
+
+### Blind verification [REAL]
+
+R1 recorded every blind-verifier request (`inputs_sent.verifier`), and the live test asserts on them:
+- each had exactly the five inputs `prompt, question, answer_type, claim_id, tool_results`;
+- no claim text appeared in the question or tool results;
+- the writer's `claims_json` held only accepted claims, and `assumptions_json` only assumption claims;
+- every answer sentence cites only accepted claims.
+
+### Verifier independence (L8)
+
+- **R1 and R2 ran the verifier on a different model family** (Qwen) from the authors (Llama). Every verify event says `same_model_as_author: false`. This is a stronger set-up than same-model checking, **but independence of reasoning is not proven**: both are small models, and agreement can still be shared error.
+- A verification after a revision that was shown an earlier verifier answer is flagged `prior_answer_reached_reviser: true`; such an agreement is weaker evidence. No redesign was made, because no defect was demonstrated; this is a measurement for MP23's evaluation.
+- **Correction (review M1):** the two real runs were recorded *before* this flag was fixed. In them, the flag is `true` for every re-verification after a revision, including R1 C1 and C2, whose revisions received no verifier answer (`question_leak`, numeric-only feedback). The code now sets the flag only when the answer reached the reviser (`test_review_m1_*`). The stored evidence files were not edited.
+- **The deciding comparer runs on the team's model.** `same_model_as_author: false` describes the blind answer only, not the verdict.
+- With no override, verify events say `same_model_as_author: true` (**[MOCK]** `test_same_model_verification_is_labelled_as_such`).
+
+### What the real runs show about the system (findings)
+
+1. **The protections held on real output.** The draft never became the answer; unsupported writer sentences were removed; only approved claims were written; every verifier call was blind.
+2. **Answer quality with 3B–4B models is poor.** In R1 the 3B extractor produced context-free fragments ("20 USD", "4", "pens_cost * pens_quantity") instead of self-contained claims. A fragment ("20 USD") was accepted and published as the whole answer. Approval does not make a fragment a useful answer. Recommendation (MP23, needs approval):
+   - a deterministic self-containedness check at claim admission;
+   - and/or a larger team model.
+3. **Small-model judges misfire.**
+   - A question writer asked "What is the task ID of the claim?"; the verifier answered "C5" and the comparer agreed (R1, C5 was later rejected).
+   - The consistency checker raised false conflicts (R2).
+   - The leak checker rejected an exact claim copy, and answered only 1 of 8 sentences (R2).
+4. **The claim cap has no specialist share.** In R1 the draft's six claims filled `max_claims=6`, and both specialists' claims were dropped ("claim cap reached"). With the default of 24 this is less likely, but still possible.
+5. **Latency.** `qwen3:4b` thinking dominates (R1: 395 s of 566 s). A full real job takes 10–22 minutes on this laptop, against 9–15 s for one direct call.
+6. **The verbatim finalizer was used in both runs**, after writer and leak-checker failures. It kept approved work. In R2 it wrote a sentence the small leak checker had (wrongly) rejected, because the sentence is the claim's exact text. This is the Phase A design: exact text needs no model check.
+
+## 6. Failure tests [MOCK]
+
+`tests/test_phase_b.py`, through the real `OpenAICompatibleProvider` with the network replaced:
+
+| Condition | Result |
+|---|---|
+| Provider unavailable (connection refused) | the job fails with `ProviderError`; no answer |
+| Timeout (`ReadTimeout`) in verification | no claim is approved by a verification that never returned; usage unknown, not 0 |
+| Rate limit (429 + Retry-After) | retried, then `provider_error` recorded |
+| Malformed body / empty content / not JSON / wrong schema (writer) | writer `failed`, claim-per-sentence writer, leak check; only claim texts written |
+| Missing usage | every call `total_tokens: null`, cost incomplete |
+| Substituted model (all calls / verifier only) | refused (`ModelMismatch`); the job fails / no verdict is used |
+| Budget exhaustion | the cap holds; partial or unavailable, approved claims only |
+| Healthy run | identity and usage recorded on every call |
+
+Provider-level unit tests for these conditions already existed (`test_provider.py`, `test_hosted_providers.py`, `test_reliability.py`).
+
+## 7. Tests and commands
+
+```
+pytest -p no:cacheprovider -q                                    # 919 passed, 8 skipped [MOCK]
+ruff check .  &&  ruff format --check .                          # clean
+SEED_LIVE_OLLAMA=1 pytest -p no:cacheprovider -q -s tests/test_live_ollama.py   # [REAL] 1 passed, 566 s
+SEED_TEST_DOCKER=1 pytest -p no:cacheprovider -q tests/test_container.py        # 6 passed
+docker run -e SEED_PROVIDER=mock ... ; python scripts/mcp_smoke.py <url> --solve # OK [MOCK]
+python scripts/live_smoke.py http://127.0.0.1:8766/mcp --baseline              # [REAL] factual completed; stopped by memory guard
+```
+
+- The 8 skips are environment-only:
+  - Docker (run separately, above);
+  - Linux root-volume tests;
+  - the `0.0.0.0` bind test;
+  - the opt-in live test.
+- For the MCP live run, start the server with the settings in section 3 plus `SEED_TRANSPORT=streamable-http PORT=8766 SEED_MAX_TRACE_BYTES=0`.
+- Run only one job at a time on a laptop.
+
+## 8. Independent review
+
+A read-only reviewer agent (the project's `security-auditor`) reviewed the uncommitted change and both real-model evidence files. It reported **no critical or high findings**.
+
+| Finding | Resolution |
+|---|---|
+| M1 `prior_answer_reached_reviser` set for every revision, even without a verifier answer (and the docs said so) | Fixed: a flag on the claim record is set only when the feedback held an independent answer (`test_review_m1_*`). Docs corrected; the stored evidence predates the fix |
+| M2 Preflight ignored `SEED_VERIFIER_*` | Fixed: the verifier is checked like the other models (`test_review_m2_*`) |
+| M3 Verifier inherited the team's OpenRouter pins and reasoning | Fixed: reset unless `SEED_VERIFIER_*` sets them (`test_review_m3_*`) |
+| M4 `live_smoke.py` crashed on a bounded (truncated) trace | Fixed: omitted sections are fetched page by page (`test_review_m4_*`). R2 ran with `SEED_MAX_TRACE_BYTES=0` |
+| L1 `same_model_as_author` compared requested names only | Fixed: compares the reported model with `model_matches`; `null` when unreported |
+| L2 Cost: same id on a differently priced endpoint; verifier prices unused; token totals mix both models | Documented (estimate stays conservative; provider-reported cost is per call) |
+| L3 The work deadline uses the team's timeout only | Documented |
+| L4 `JobService` builds a real verifier even with an injected mock team | Documented (test and config issue only) |
+| L5 `.env.example` said "a different base URL" | Fixed (the key is dropped whenever the variable is set) |
+| L6 Override provider and config could disagree | Fixed: `Runner` refuses a mismatched pair (`test_review_l6_*`) |
+| L7 Call-record `provider` is the adapter type (`openai`), not the endpoint | Documented |
+| L8 Docs understated small-model misfires; the comparer runs on the team model | Fixed in sections 5 and 9 |
+| L9 R2 `removed_sentences` lists sentences the verbatim finalizer re-added | Documented: they were removed from the writer path, then re-added as exact claim texts |
+| L10 A verification question carried the claim's expression | Pre-existing (Phase A); the numeric check overruled the wrong "agree" |
+| T1–T5 Test gaps | Fixed: an override through the real adapter (the team key never reaches the verifier endpoint; identity checked against the verifier's config); the timeout test asserts the verifier was called; sentences must cite at least one claim; the live test checks the `prompt` input; a priced positive control for cost |
+
+The reviewer confirmed:
+- **Identity:** each override uses its own adapter and identity check, and all 96 real call records name the requested model.
+- **Key handling:** no key reaches another endpoint or any trace.
+- **Shared limits:** overridden calls share the cap, reserve and semaphore.
+- **Blind inputs:** all 7 R1 verifier requests had exactly the five claim-free inputs.
+- **Citations:** both final answers cite approved claims only.
+- **Verbatim finalizer:** acceptable (exact claim text cannot carry unapproved content).
+
+## 9. Known limitations
+
+- **Real-model evidence is two runs, on two prompts, with 3B–4B local models.** It shows the pipeline works on real output. It says nothing about quality at scale, or with larger or hosted models.
+- **Not run on real models:**
+  - the incomplete-information prompt;
+  - `baseline` and the calculation prompt over MCP (memory);
+  - any hosted provider (no key, no approval).
+- **Model identity** is the model name the server reports.
+- **Independence** of the verifier is not proven (L8); the flags in the trace only make it visible. The comparer that turns the blind answer into a verdict runs on the team's model.
+- **Small judges misfire** (question writer, comparer, consistency and leak checkers on a 3B model). The protections stop unapproved text, but they cannot make a weak approval correct.
+- **Search fairness** (from Phase A) remains open, and must be resolved before Phase C.
