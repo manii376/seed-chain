@@ -111,8 +111,20 @@ assumption that only a live run can confirm.
     prose sentences share a paragraph. Earlier versions joined every sentence into one
     paragraph, and v1 merged a bold-only label into the next sentence.
   - Only a list marker followed by a space (`- `, `* `, `+ `) is removed from caveat lines
-    and from unsupported-claim judge input (`layout-v2`); bold `**` and other inline formatting
+    and from unsupported-claim judge input (`layout-v3`); bold `**` and other inline formatting
     are never stripped.
+  - `join-blocks-v3`: fenced code (``` or ~~~, with its language label) is kept verbatim,
+    including indentation and internal newlines, also when a block arrives split across
+    writer entries; an unclosed fence is left as written. Claim tags of code entries are placed
+    on their own line after the closing fence, never inside code. Horizontal rules (`---`,
+    `***`, `___`) stand alone between blank lines; lettered items (`a)`, `b.`) are list items.
+    The writer is told to keep a whole code block in one entry, but the joiner does not rely
+    on it. Code lines inside a free-text answer are never read as layout headings.
+- **Claim-judge input [impl] (`claim-judge-input-v1`):** the unsupported-claim judge receives
+  prose sentences only. Fenced code blocks are left out (`claim_judge_input` records the
+  sentence count and `code_blocks_excluded`), so code is neither judged as a factual sentence
+  nor treated as verified. Inline code inside a sentence stays. Three texts are kept apart per
+  arm: the original `answer`, the judge-visible `judge_text`, and this claim-judge input.
 - **Judge-visible text [impl]:** every arm is rendered as `Answer:` followed by
   `Assumptions and caveats:` with one item per line, or `- None stated.`.
   - Team claim tags (`[C1]`, `[S2]`) and internal identifiers are removed.
@@ -227,6 +239,37 @@ Benchmark items must supply `expected_answers` where an exact check is possible.
   (timestamp file names can collide). Arms reused on resume are counted in the rows, not as
   discarded. Known tokens and reported cost of discarded work are included; unknown usage keeps
   `disclosure.generation_tokens.complete` and the reported cost total incomplete.
+  Each discarded segment carries a `segment_id` (`segment-id-v1`), derived from its source
+  run, item, arm, kind, state and attempt ids; segments are de-duplicated by it, so distinct
+  segments that share run, item, arm and kind are never merged. Segments from older
+  checkpoints, which have no attempt ids, get a stable content-derived `legacy-` id; two
+  identical legacy records cannot be told apart, so one is kept and
+  `ambiguous_legacy_duplicates` makes `exact` false. An attempt id that appears in two merged
+  segments is counted once (`duplicate_attempt_ids`).
+- **Durable attempt ledger [impl] (`attempt-ledger-v1`):** every outbound model HTTP attempt of
+  an evaluation gets a unique `attempt_id` and is written to `<result>.attempts.jsonl` (append
+  only, one writer) before it is sent: `reserved` (the cap slot is taken), then
+  `dispatch_started`, fsynced before the transport is called, then `response_received` (any
+  HTTP status: the provider received it) or `transport_failed` (no response). A `settled`
+  event links the attempt to the call record holding its usage. Each record holds the run id,
+  item, arm, agent, logical call id, retry index, model and timestamps.
+  - When a run stops, an attempt still at `dispatch_started` is `interrupted_unknown`
+    (possibly sent; provider receipt unknown), and one only `reserved` is
+    `reserved_not_dispatched` (never sent). A terminal state is never downgraded, and a
+    truncated last line is skipped and reported.
+  - Resume imports the earlier ledger keyed by attempt id, so an attempt is never duplicated
+    and an interrupted in-flight attempt is never lost. A retry always gets a new attempt id;
+    nothing is replayed under an old one.
+  - `disclosure.request_attempts.generation` / `.judge` count every possibly-sent attempt once
+    (from the ledger; never fewer than the call records plus the unsettled attempts).
+    `request_attempts.ledger` gives confirmed responses, confirmed transport failures,
+    uncertain in-flight attempts, reserved-not-dispatched and unsettled attempts. An unsettled
+    attempt has unknown usage: token and cost totals are marked incomplete, never zero.
+  - **Limit:** this is exactly-once accounting of the application's own durable records. It
+    cannot show whether the provider received, processed or billed an attempt that got no
+    response; such attempts are reported as uncertain. OpenRouter documents no idempotency key
+    for chat completions, so none is sent and no provider-side de-duplication is assumed. A
+    missing earlier ledger makes the totals non-authoritative (`prior_missing`).
 - Per arm and per judge operation, the results record calls, failed calls, tokens as reported,
   `reported_cost_usd` (null unless every call reported a charge), `reported_cost_known_usd`
   (a lower bound), estimated cost (separate), latency and calls without usage.
@@ -327,10 +370,16 @@ Benchmark items must supply `expected_answers` where an exact check is possible.
   so the gate always checks the real protocol, and an edit after preregistration refuses the
   run. The result records the protocol path, its preregistered and current sha256, and its
   status.
-- **Result-affecting files:** no modified, staged, deleted or untracked file may exist under
-  `seed_chain/`, `prompts/`, `pyproject.toml` or `requirements.lock`; each is checked
-  individually (`git status --porcelain -z --untracked-files=all`). Git-ignored files such as
-  `__pycache__` are not reported. Paths outside this scope, such as a user's
+- **Result-affecting files (gate `prereg-gate-v3`):** no modified, staged, deleted or
+  untracked file may exist under `seed_chain/`, `prompts/`, `pyproject.toml` or
+  `requirements.lock`; each is checked individually (`git status --porcelain -z
+  --untracked-files=all`). Also refused, because `git status` cannot see their changes:
+  tracked files marked `assume-unchanged` or `skip-worktree` (`git ls-files -v`; refused even
+  unmodified, never cleared) and Git-ignored files under those paths, whichever rule ignores
+  them (a nested `.gitignore`, `.git/info/exclude` or the global `core.excludesFile`). Only
+  generated caches are allowed: files inside `__pycache__`, `.pytest_cache`, `.ruff_cache` or
+  `.mypy_cache`, and `*.pyc`/`*.pyo`. Git runs without inherited `GIT_*` variables, so
+  `GIT_INDEX_FILE` or `GIT_WORK_TREE` cannot point the check elsewhere. Paths outside this scope, such as a user's
   `.claude/settings.json` or `.codex/`, are not inspected. The check only reads: nothing is
   staged, cleaned or deleted.
 - **Development mode** is the default. It is labelled `run_mode: development`,
