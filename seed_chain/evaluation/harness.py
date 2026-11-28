@@ -55,7 +55,7 @@ EQUAL = "equal_budget"  # arm C: the token-budget-matched baseline (key kept for
 CORE = (BASELINE, TEAM, EQUAL)
 LABELS = {BASELINE: "A: standard baseline", TEAM: "B: Seed Chain team",
           EQUAL: f"C: {equal_budget.LABEL}"}  # fmt: skip
-PROTOCOL_VERSION = "three-arm-double-order-v2"
+PROTOCOL_VERSION = "three-arm-double-order-v3"
 DEVELOPMENT, PRIMARY = identity.DEVELOPMENT, identity.PRIMARY
 # Versions of every result-affecting calculation: recorded and checked on resume.
 VERSIONS = {

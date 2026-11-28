@@ -30,7 +30,7 @@ from seed_chain.contracts import (
 )
 from seed_chain.models import ClaimList, ClaimRecord, RevisionOutput, SpecialistOutput, TeamState
 from seed_chain.prompts import wrap_data
-from seed_chain.provider import BudgetExceeded, ProviderError, Runner
+from seed_chain.provider import BudgetExceeded, IdentityUnverified, ProviderError, Runner
 from seed_chain.search import NullSearch, SearchTool, format_results
 
 log = logging.getLogger(__name__)
@@ -60,9 +60,16 @@ def final_reserve(max_retries: int) -> int:
 
 
 def work_deadline(job_timeout_s: float, call_timeout_s: float) -> float:
-    """When a server job stops launching work so that finalization still fits in its hard
-    timeout: a quarter of the job, at most two provider-call timeouts, before the end."""
+    """When a server job stops launching work so that finalization still has a protected
+    window: a quarter of the job, at most two provider-call timeouts, before the end."""
     return max(0.0, job_timeout_s - min(0.25 * job_timeout_s, 2 * call_timeout_s))
+
+
+def finalize_deadline(job_timeout_s: float) -> float:
+    """When the model finalization (writer, leak checker, their JSON and transport retries)
+    must be done: just before the hard job timeout, leaving time to write the approved claims
+    verbatim and store the result."""
+    return max(0.0, job_timeout_s - min(5.0, 0.05 * job_timeout_s))
 
 
 _PROVENANCE = " [provenance: "  # Python-written suffix on a "source" claim's evidence.detail
@@ -360,9 +367,13 @@ class Pipeline:
         ablations: set[str] | frozenset[str] = frozenset(),
         on_event: EventSink | None = None,
         deadline_s: float | None = None,
+        finalize_by_s: float | None = None,
     ) -> None:
-        """`deadline_s`: seconds after solve() starts at which the team stops launching work and
-        finalizes from what it has approved (the server sets it below its hard job timeout)."""
+        """Deadlines, in seconds after solve() starts (the server sets both below its hard job
+        timeout, which stays the last backstop):
+        `deadline_s`: the team stops launching work and finalizes from what it has approved.
+        `finalize_by_s`: the closed-book writer and leak checker must have finished; if they have
+        not, the approved claims are written verbatim (see `_verbatim`), with no model call."""
         unknown = set(ablations) - ABLATIONS
         if unknown:
             raise ValueError(f"unknown ablations {sorted(unknown)}")
@@ -376,7 +387,10 @@ class Pipeline:
         self._next_gap = 1
         self._state: TeamState | None = None
         self._mode: str | None = None
+        if deadline_s is not None and finalize_by_s is not None and finalize_by_s < deadline_s:
+            raise ValueError("finalize_by_s must not be earlier than deadline_s")
         self.deadline_s = deadline_s
+        self.finalize_by_s = finalize_by_s
 
     @property
     def mode(self) -> str | None:
@@ -417,10 +431,15 @@ class Pipeline:
         st = self._state = TeamState()
         tools = ["calculator", "none"] + (["search"] if self.search.available else [])
         self._stage(st, "draft", "running")
-        plan, baseline = await asyncio.gather(
+        got = await asyncio.gather(
             self._plan(prompt, tools, st),
             self.r.text("generalist_answer", {"prompt": wrap_data(prompt)}),
-        )  # a failing baseline call fails the job: there is nothing to fall back to
+            return_exceptions=True,
+        )  # both settle first, so no call is left running after the job has failed
+        for x in (got[1], got[0]):  # a failing baseline call fails the job (the draft first)
+            if isinstance(x, BaseException):
+                raise x
+        plan, baseline = got
         self._stage(st, "draft", "completed", chars=len(baseline))
         self._baseline = baseline
         st.plan = plan.model_dump()
@@ -451,16 +470,7 @@ class Pipeline:
         finally:
             self.r.reserve = 0  # whatever is left now belongs to finalization
         self._propagate(st)  # a stop may leave accepted claims resting on undecided ones
-        final, removed, final_error = None, st.removed_sentences, None
-        if st.stopped and st.stopped["kind"] == "identity_unverified":
-            final_error = "finalization not attempted: the job may send no further requests"
-        else:
-            try:  # only BudgetExceeded escapes _write; every other failure is handled inside it
-                final, removed = await self._write(prompt, st)
-            except BudgetExceeded as e:
-                final_error = f"finalization failed: {e}"
-                if st.stopped is None:
-                    self._record_stop(st, e)
+        final, removed, final_error = await self._finalize(prompt, st, t0)
         if final_error:
             st.warnings.append(final_error)
         error = st.stopped["reason"] if st.stopped else None
@@ -508,8 +518,92 @@ class Pipeline:
             self._stage(st, "communication", "skipped", reason="no specialists")
         await self._verify_and_decide(prompt, plan, st)
 
-    def _record_stop(self, st: TeamState, e: BaseException) -> None:
-        if isinstance(e, TimeoutError):
+    async def _finalize(
+        self, prompt: str, st: TeamState, t0: float
+    ) -> tuple[FinalAnswer | None, list[dict[str, Any]], str | None]:
+        """Write the approved claims: the closed-book writer, number check and leak checker,
+        within the protected window up to `finalize_by_s`. If that window or the request budget
+        runs out, or the leak checker cannot run, the approved claims are written verbatim
+        instead (`_verbatim`): approved work is never lost to a controlled stop. Returns
+        (answer or None, removed sentences, error)."""
+        if st.stopped and st.stopped["kind"] == "identity_unverified":
+            # replies may not be from the pinned model: nothing more is written for this job
+            return None, st.removed_sentences, "finalization not attempted: identity unverified"
+        window = None
+        why = None
+        try:
+            if self.finalize_by_s is None:
+                final, removed = await self._write(prompt, st)
+            else:
+                left = max(0.0, self.finalize_by_s - (time.perf_counter() - t0))
+                async with asyncio.timeout(left) as window:
+                    final, removed = await self._write(prompt, st)
+        except IdentityUnverified as e:
+            if st.stopped is None:
+                self._record_stop(st, e)
+            return None, st.removed_sentences, f"finalization failed: {e}"
+        except BudgetExceeded as e:
+            why = f"request budget reached during finalization ({e})"
+            if st.stopped is None:
+                self._record_stop(st, e)
+        except TimeoutError as e:
+            if window is None or not window.expired():
+                raise
+            why = f"finalization window of {self.finalize_by_s:g}s reached"
+            if st.stopped is None:
+                self._record_stop(st, e, kind="deadline", reason=why)
+        else:
+            approved = any(r.status in ("accepted", "assumption") for r in st.records.values())
+            if st.stages.get("leak_check", {}).get("status") == "failed":
+                why = "leak checker unavailable"
+            elif approved and not (final.answer or final.assumptions_section):
+                why = "no written sentence survived the citation, number and leak checks"
+            else:
+                return final, removed, None
+        st.warnings.append(f"{why}: approved claims written verbatim")
+        return self._verbatim(st, why), st.removed_sentences, None
+
+    def _verbatim(self, st: TeamState, why: str) -> FinalAnswer:
+        """Deterministic finalizer: every accepted claim as one answer sentence and every
+        assumption claim as one assumptions sentence, each citing only itself and equal to the
+        claim's text. Support is exact by construction, so no model leak check is needed; nothing
+        the writer composed survives."""
+        accepted = [(k, r.claim) for k, r in st.records.items() if r.status == "accepted"]
+        assumed = [(k, r.claim) for k, r in st.records.items() if r.status == "assumption"]
+        gone = {x["sentence"] for x in st.removed_sentences}
+        for s in (st.writer_output or {}).get("answer", []) + (st.writer_output or {}).get(
+            "assumptions_section", []
+        ):
+            if s["sentence"] not in gone:
+                st.removed_sentences.append(
+                    {
+                        "sentence": s["sentence"],
+                        "reason": f"withheld: {why}; claims written verbatim",
+                    }
+                )
+        final = FinalAnswer(
+            answer=[Sentence(sentence=c.text, claims=[k]) for k, c in accepted],
+            assumptions_section=[Sentence(sentence=c.text, claims=[k]) for k, c in assumed],
+        )
+        texts = {k: c.text for k, c in accepted + assumed}
+        assert all(s.sentence == texts[s.claims[0]] and len(s.claims) == 1
+                   for s in final.answer + final.assumptions_section)  # fmt: skip
+        recovery = "approved claims written verbatim (exact text: no model check needed)"
+        if st.stages.get("write", {}).get("status") != "completed":
+            self._stage(st, "write", "failed", error=why, recovery=recovery)
+        if st.stages.get("number_check", {}).get("status") != "completed":
+            self._stage(st, "number_check", "completed", checked=len(texts), removed=0)
+        self._stage(st, "leak_check", "failed", error=why, recovery=recovery)
+        self.emit("write", sentences=len(final.answer), assumptions=len(final.assumptions_section),
+                  removed=len(st.removed_sentences), verbatim=True)  # fmt: skip
+        return final
+
+    def _record_stop(
+        self, st: TeamState, e: BaseException, kind: str | None = None, reason: str | None = None
+    ) -> None:
+        if kind is not None:
+            reason = reason or str(e)
+        elif isinstance(e, TimeoutError):
             kind, reason = "deadline", f"work deadline of {self.deadline_s:g}s reached"
         elif isinstance(e, BudgetExceeded):
             kind, reason = e.kind, str(e)
@@ -818,47 +912,89 @@ class Pipeline:
         totals: dict[str, int],
     ) -> None:
         """One bounded round for one layer: route every ask/GAP, then re-run each asker that
-        received an answer. A re-run's own new GAPs stay open; they are not routed again."""
+        received an answer. A re-run's own new GAPs stay open; they are not routed again.
+
+        Answers come from a stable snapshot: a same-layer peer that is itself an asker may still
+        be replaced by its own re-run, so its askers are served only after that re-run (waves).
+        Askers that wait on each other (a cycle) get no answer from one another (the question
+        stays an open GAP); the lead's context never includes claims of a task still in flux."""
         jobs = [(asker, item) for asker, items in pending.items() for item in items]
         if not jobs:
             return
         self._stage(st, "communication", "running")
-        routed = await asyncio.gather(
-            *(self._route(prompt, plan, a, i, st, ran) for a, i in jobs), return_exceptions=True
-        )
+        who = {id(item): self._responder(plan, asker, item, ran) for asker, item in jobs}
+        remaining = [a for a in pending if pending[a]]
         stop: BaseException | None = None
-        answers: dict[str, list[dict[str, str]]] = {}
-        for (asker, item), answer in zip(jobs, routed, strict=True):
-            if isinstance(answer, BaseException):
-                if not isinstance(answer, BudgetExceeded):
-                    raise answer
-                stop, answer = stop or answer, None
-            if answer is None:
+        while remaining and stop is None:
+            busy = set(remaining)
+            wave = [a for a in remaining
+                    if not ({who[id(i)] for i in pending[a]} & (busy - {a}))]  # fmt: skip
+            cycle = not wave
+            wave = wave or list(remaining)  # askers waiting on each other: serve the rest now
+            wave_jobs = [(a, i) for a in wave for i in pending[a]]
+            routed = await asyncio.gather(
+                *(self._route(prompt, plan, a, i, st, who[id(i)], busy, cycle) for a, i in wave_jobs),
+                return_exceptions=True,
+            )  # fmt: skip
+            answers: dict[str, list[dict[str, str]]] = {}
+            asked: dict[str, list[Gap]] = {}
+            for (asker, item), answer in zip(wave_jobs, routed, strict=True):
+                if isinstance(answer, BaseException):
+                    if not isinstance(answer, BudgetExceeded):
+                        raise answer
+                    stop, answer = stop or answer, None
+                if answer is None:
+                    if isinstance(item, Gap):
+                        st.open_gaps.append(item)
+                    continue
+                question = item.question if isinstance(item, Gap) else item.body
+                answers.setdefault(asker, []).append({"question": question, **answer})
                 if isinstance(item, Gap):
-                    st.open_gaps.append(item)
-                continue
-            question = item.question if isinstance(item, Gap) else item.body
-            answers.setdefault(asker, []).append({"question": question, **answer})
-        totals["routed"] += len(jobs)
-        totals["answered"] += sum(len(v) for v in answers.values())
-        if stop is not None:
-            raise stop
-        reruns = await asyncio.gather(
-            *(self._rerun(prompt, plan, asker, got, st) for asker, got in answers.items()),
-            return_exceptions=True,
-        )
-        for res in reruns:
-            if isinstance(res, BaseException):
-                if not isinstance(res, BudgetExceeded):
-                    raise res
-                stop = stop or res
-            elif res is False:
-                totals["rerun_failed"] += 1
-        totals["reruns"] += len(answers)
+                    asked.setdefault(asker, []).append(item)
+            totals["routed"] += len(wave_jobs)
+            totals["answered"] += sum(len(v) for v in answers.values())
+            if stop is not None:  # answered but never applied, and never routed: still open
+                st.open_gaps += [g for gs in asked.values() for g in gs]
+                st.open_gaps += [i for a in remaining if a not in wave
+                                 for i in pending[a] if isinstance(i, Gap)]  # fmt: skip
+                break
+            order = list(answers)
+            reruns = await asyncio.gather(
+                *(self._rerun(prompt, plan, a, answers[a], st) for a in order),
+                return_exceptions=True,
+            )
+            for asker, res in zip(order, reruns, strict=True):
+                if isinstance(res, BaseException):
+                    if not isinstance(res, BudgetExceeded):
+                        raise res
+                    stop, res = stop or res, False
+                if res is False:  # the answers never reached a final claim: still unresolved
+                    totals["rerun_failed"] += 1
+                    st.open_gaps += asked.get(asker, [])
+                for route in st.gap_routing:
+                    if route["asker"] == asker and route.get("status") == "answered":
+                        route["applied"] = res is True
+            totals["reruns"] += len(order)
+            remaining = [a for a in remaining if a not in wave]
+            if stop is not None:  # later waves were never routed
+                st.open_gaps += [i for a in remaining for i in pending[a] if isinstance(i, Gap)]
         if stop is not None:
             raise stop
         self._stage(st, "communication", "partial" if totals["rerun_failed"] else "completed",
                     **totals)  # fmt: skip
+
+    def _responder(self, plan: Plan, asker: str, item: Gap | Message, ran: set[str]) -> str:
+        """Whose context answers an ask/GAP: "tool" (search), a task id, or "lead"."""
+        if isinstance(item, Gap) and item.route == "tool":
+            return "tool"
+        if isinstance(item, Message):
+            responder = item.to if item.to.startswith("T") else "lead"
+        else:
+            responder = "lead"
+            if item.route == "peer":
+                others = [t.id for t in plan.tasks if t.id != asker]
+                responder = others[0] if len(others) == 1 else "lead"
+        return responder if responder == "lead" or responder in ran else "lead"
 
     async def _rerun(
         self, prompt: str, plan: Plan, asker: str, answers: list[dict[str, str]], st: TeamState
@@ -869,10 +1005,11 @@ class Pipeline:
         mine = lambda m: m["origin"] == "specialist" and m["task_id"] == asker  # noqa: E731
         superseded = {k: r for k, r in st.records.items()
                       if r.origin == "specialist" and r.claim.task_id == asker}  # fmt: skip
-        saved = {"merged": {k: list(r.merged_from) for k, r in st.records.items()},
-                 "decisions": list(st.decisions), "conflicts": list(st.conflicts),
-                 "sources": {k: st.claim_sources[k] for k in superseded
-                             if k in st.claim_sources}}  # fmt: skip
+        # only this asker's own entries are taken out (and put back if the re-run fails): peers
+        # re-running in the same wave change theirs at the same time
+        own_merges = {k: [m for m in r.merged_from if mine(m)] for k, r in st.records.items()}
+        own_decisions = [d for d in st.decisions if d.startswith(f"{asker}: ")]
+        own_conflicts = [c for c in st.conflicts if c.get("from") == asker]
         for cid in superseded:  # out of the ledger while the re-run is admitted
             del st.records[cid]
         for r in st.records.values():  # its duplicates merged into generalist claims, too
@@ -884,9 +1021,11 @@ class Pipeline:
         except ProviderError as e:  # keep the first run's (still unverified) claims as they were
             st.warnings.append(f"specialist re-run {asker} failed, first-run claims kept: {e}")
             st.records.update(superseded)
-            for k, r in st.records.items():
-                r.merged_from = saved["merged"].get(k, r.merged_from)
-            st.decisions, st.conflicts = saved["decisions"], saved["conflicts"]
+            for k, entries in own_merges.items():
+                if k in st.records:
+                    st.records[k].merged_from += entries
+            st.decisions += own_decisions
+            st.conflicts += own_conflicts
             return False
         except BaseException:  # a stop: the first run's claims stay out (they were unverified)
             for k in superseded:
@@ -907,22 +1046,27 @@ class Pipeline:
         asker: str,
         item: Gap | Message,
         st: TeamState,
-        ran: set[str] | None = None,
+        responder: str,
+        unsettled: set[str] = frozenset(),  # type: ignore[assignment]
+        cycle: bool = False,
     ) -> dict[str, str] | None:
         """Answer an ask/GAP from existing context; None means unanswered (it stays a GAP).
         Every route is recorded in `gap_routing`: the asker, the recipient it addressed, whose
-        context answered it, and the component that produced the answer (search, or the
-        gap_answerer prompt speaking from that context; never the peer agent itself)."""
+        context answered it, the claim snapshot that context held, and the component that
+        produced the answer (search, or the gap_answerer prompt speaking from that context;
+        never the peer agent itself). `unsettled`: tasks of this layer whose claims a re-run may
+        still replace; their claims are never used as context."""
         question = item.question if isinstance(item, Gap) else item.body
+        addressed = item.route if isinstance(item, Gap) else item.to
         route: dict[str, Any] = {
             "asker": asker,
             "item": item.id if isinstance(item, Gap) else "message",
             "kind": "gap" if isinstance(item, Gap) else "ask",
-            "addressed_to": item.route if isinstance(item, Gap) else item.to,
+            "addressed_to": addressed,
             "question": question,
         }
         st.gap_routing.append(route)
-        if isinstance(item, Gap) and item.route == "tool":
+        if responder == "tool":
             route["context"] = "search"
             if not self.search.available:
                 route["status"] = "unanswered: search disabled"
@@ -939,32 +1083,37 @@ class Pipeline:
                                          gap=item.id)  # fmt: skip
             route.update(status="answered", answered_by="search", sources=ids)
             return {"from": "tool", "answer": format_results(found, ids)}
-        if isinstance(item, Message):
-            responder = item.to if item.to.startswith("T") else "lead"
-        else:
-            responder = "lead"
-            if item.route == "peer":
-                others = [t.id for t in plan.tasks if t.id != asker]
-                responder = others[0] if len(others) == 1 else "lead"
-        if responder != "lead" and ran is not None and responder not in ran:
-            route["note"] = f"{responder} has not run yet; answered from the lead's context"
-            responder = "lead"
-        route.update(context=responder, answered_by="gap_answerer")
+        if responder == "lead" and addressed.startswith("T") and addressed != asker:
+            route["note"] = f"{addressed} has not run yet; answered from the lead's context"
+        route["context"] = responder
+        if cycle and responder in unsettled - {asker}:
+            route["status"] = (f"unanswered: {responder} is itself waiting for answers in this "
+                               "layer, so its claims may still change")  # fmt: skip
+            return None
+        stable = [r for r in st.records.values()
+                  if not (r.origin == "specialist" and r.claim.task_id in unsettled)]  # fmt: skip
         if responder == "lead":
+            used = [r for r in stable if r.claim.task_id != asker]
+            flux = tuple(f"{t}: " for t in unsettled - {asker})
             context = {
                 "understanding": plan.understanding,
                 "constraints": plan.constraints,
-                "decisions": st.decisions,
-                "claims": [r.claim.text for r in st.records.values() if r.claim.task_id != asker],
-            }
+                "decisions": [d for d in st.decisions if not d.startswith(flux)] if flux
+                else st.decisions,
+                "claims": [r.claim.text for r in used],
+            }  # fmt: skip
         else:
             task = next(t for t in plan.tasks if t.id == responder)
-            context = {
-                "goal": task.goal,
-                "claims": [
-                    r.claim.text for r in st.records.values() if r.claim.task_id == responder
-                ],
-            }
+            # what that peer itself produced (its claims, and claims it asserted that were
+            # merged into draft records); generalist-draft claims are not the peer's
+            used = [r for r in stable if (r.origin == "specialist" and r.claim.task_id == responder)
+                    or any(m["task_id"] == responder for m in r.merged_from)]  # fmt: skip
+            context = {"goal": task.goal, "claims": [r.claim.text for r in used]}
+            runs = [x["run"] for x in st.specialist_runs
+                    if x["task_id"] == responder and x["status"] == "completed"]  # fmt: skip
+            route["responder_run"] = runs[-1] if runs else None
+        route["snapshot"] = {"claim_ids": [r.claim.id for r in used],
+                             "excluded_unsettled": sorted(unsettled - {asker})}  # fmt: skip
         try:
             msg = await self.r.json(
                 "gap_answerer",
@@ -982,6 +1131,7 @@ class Pipeline:
         except ProviderError as e:
             route["status"] = f"unanswered: {str(e)[:200]}"
             return None
+        route["answered_by"] = "gap_answerer"
         msg.from_, msg.to, msg.type = responder, asker, "answer"
         st.messages.append(msg)
         if msg.body.strip().strip(".").upper() == "UNKNOWN" or not msg.body.strip():
@@ -1173,9 +1323,10 @@ class Pipeline:
                     break
                 pending = await self._round(prompt, plan, st, pending, rnd, max_rounds, n)
         except BaseException:
-            # a stop on its way out: the running stage is reported failed by _stages; only the
-            # revision attempts that did finish are summarised here
-            self._settle_revision(st, n)
+            # a stop on its way out: the running stage is reported failed by _stages; if no
+            # revision was running, the attempts that did finish are summarised here
+            if st.stages.get("revision", {}).get("status") != "running":
+                self._settle_revision(st, n)
             raise
         self._settle_revision(st, n)
         self._settle_stages(st, n)
@@ -1266,7 +1417,8 @@ class Pipeline:
                 reason = res["numeric_detail"]
             refuted = res["numeric"] == "fail" or res["verdict"] == "disagree"
             if status == "assumption" and rec.revisions and refuted:
-                # relabelling a refuted claim "Assumption:" must not get it written anyway
+                # relabelling a refuted claim "Assumption:" must not get it written anyway (an
+                # original explicit assumption is never sent to revision: docs/decisions.md)
                 status = "revise"
                 reason = "revised into an assumption that the independent check still contradicts"
             rec.log("decision", round=rnd, status=status, reason=reason)
@@ -1329,6 +1481,7 @@ class Pipeline:
             rec.status = "rejected"
             reason = "withdrawn by its author" if outcome == "withdrawn" else "revision failed"
             rec.log("decision", round=rnd, status="rejected", reason=reason)
+        self._settle_revision(st, n)  # this round's revisions are done: a later stop keeps it
         if stop is not None:
             raise stop
         # a revised claim's accepted dependants (direct or not) were judged against its old
@@ -1368,6 +1521,7 @@ class Pipeline:
             "decision_reason": reason,
             "author": self._author(rec),
             "author_task": {"id": task.id, "goal": task.goal} if task else None,
+            "also_asserted_by": [m["task_id"] for m in rec.merged_from],
             "verification_question": res.get("question"),
             "independent_answer": {k: blind.get(k) for k in ("answer", "basis", "confidence")}
             if blind else None,
@@ -1435,22 +1589,34 @@ class Pipeline:
         return "ok"
 
     def _propagate(self, st: TeamState) -> None:
-        """Accepted claims that depend on rejected/assumption claims cannot stay accepted."""
+        """Accepted (or assumption) claims cannot rest on weaker premises: a claim that depends
+        on a rejected or missing claim is rejected; one that depends on an undecided (pending)
+        claim becomes undecided and is not written; an accepted claim that depends on an
+        assumption becomes an assumption. Repeated until nothing changes."""
         changed = True
         while changed:
             changed = False
             for rec in st.records.values():
-                if rec.status != "accepted":
+                if rec.status not in ("accepted", "assumption"):
                     continue
-                weak = [
-                    d
-                    for d in rec.claim.evidence.depends_on
-                    if d not in st.records or st.records[d].status != "accepted"
+                deps = rec.claim.evidence.depends_on
+                gone = [
+                    d for d in deps if d not in st.records or st.records[d].status == "rejected"
                 ]
-                if weak:
-                    rec.status = "assumption"
-                    rec.log("decision", status="assumption", reason=f"depends on unverified {weak}")
-                    changed = True
+                open_ = [d for d in deps if d in st.records and st.records[d].status == "pending"]
+                assumed = [d for d in deps if d in st.records
+                           and st.records[d].status == "assumption"]  # fmt: skip
+                if gone:
+                    new, why = "rejected", f"depends on rejected claim(s) {gone}"
+                elif open_:
+                    new, why = "pending", f"depends on undecided claim(s) {open_}"
+                elif assumed and rec.status == "accepted":
+                    new, why = "assumption", f"depends on assumption claim(s) {assumed}"
+                else:
+                    continue
+                rec.status = new
+                rec.log("decision", status=new, reason=why)
+                changed = True
 
     # ---------------- steps 9-10: closed-book writing and leak check
 
@@ -1553,9 +1719,9 @@ class Pipeline:
                             withheld=sum(not keep[p["index"]] for p in payload),
                             unanswered=len(unanswered))  # fmt: skip
             except ProviderError as e:  # unchecked sentences never survive
-                st.warnings.append(f"leak checker failed; all sentences withheld: {e}")
+                st.warnings.append(f"leak checker failed; all written sentences withheld: {e}")
                 self._stage(st, "leak_check", "failed", error=str(e),
-                            recovery="all sentences withheld")  # fmt: skip
+                            recovery="all written sentences withheld")  # fmt: skip
                 for p in payload:
                     keep[p["index"]] = False
                     removed.append({"sentence": p["sentence"], "reason": "leak check unavailable"})
@@ -1595,6 +1761,11 @@ class Pipeline:
         st = self._state or TeamState()
         return {
             "mode": "solve",
+            "outcome": {"team": "unavailable", "reason": error or "the job did not finish"},
+            "final_answer": None,
+            "final_text": "No verified answer: the job did not finish. baseline_answer is the "
+            "unverified generalist draft and writer_output is unchecked writer text; neither is "
+            "an answer. claim_trail shows what had been decided.",
             "plan": st.plan,
             "baseline_answer": self._baseline or None,
             "removed_sentences": st.removed_sentences,

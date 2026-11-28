@@ -255,7 +255,10 @@ def test_unknown_ablation_raises(settings):
         Pipeline(Runner(MockProvider(), settings.model), settings, ablations={"no_brain"})
 
 
-def test_dependency_on_rejected_claim_becomes_assumption(solve):
+def test_dependency_on_rejected_claim_is_rejected(solve):
+    """MP21 (review M2): a claim whose premise was refuted is not written, not even as an
+    assumption (it used to become an unlabelled assumption)."""
+
     def extractor(v):
         c1 = _claim("C1", "T1", "The bridge is closed.", "fact", "given")
         c2 = _claim("C2", "T1", "Traffic uses the ferry.", "fact", "given")
@@ -275,7 +278,8 @@ def test_dependency_on_rejected_claim_becomes_assumption(solve):
     t = trail(r)
     assert t["C1"]["status"] == "rejected"
     assert t["C2"]["claim"]["evidence"]["depends_on"] == ["C1"]
-    assert t["C2"]["status"] == "assumption"
+    assert t["C2"]["status"] == "rejected"
+    assert "ferry" not in r["final_text"] and "bridge" not in r["final_text"]
 
 
 # ---------------------------------------------------------------- documented bugs
@@ -311,9 +315,15 @@ def test_empty_final_answer_does_not_ship_rejected_baseline(solve):
                             for i in _load(v["items_json"])]}  # fmt: skip
 
     r, _ = solve(handlers={"leak_checker": none_supported})
-    assert r["final_answer"]["answer"] == [] and r["final_answer"]["assumptions_section"] == []
+    # MP21 (review M4): when no written sentence survives, the approved claims are written
+    # verbatim; the baseline (with its rejected content) is still never shipped
     assert r["fallback"] is None
-    assert "No claims survived verification" in r["final_text"]
+    t = trail(r)
+    for s in r["final_answer"]["answer"]:
+        (cid,) = s["claims"]
+        assert t[cid]["status"] == "accepted" and s["sentence"] == t[cid]["claim"]["text"]
+    assert r["final_answer"]["answer"] and "22 units" not in r["final_text"]
+    assert r["baseline_answer"] not in r["final_text"]
     assert r["baseline_answer"]
 
 

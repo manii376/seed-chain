@@ -29,11 +29,13 @@ def calls(p, name):
     return [q for q in p.requests if q.name == name]
 
 
-def run(handlers=None, provider=None, max_calls=300, deadline_s=None, ablations=(), **kw):
+def run(handlers=None, provider=None, max_calls=300, deadline_s=None, ablations=(),
+        finalize_by_s=None, **kw):  # fmt: skip
     s = make_settings(**kw)
     p = provider or MockProvider(handlers)
     runner = Runner(p, s.model, max_calls=max_calls)
-    pipe = Pipeline(runner, s, ablations=set(ablations), deadline_s=deadline_s)
+    pipe = Pipeline(runner, s, ablations=set(ablations), deadline_s=deadline_s,
+                    finalize_by_s=finalize_by_s)  # fmt: skip
     return asyncio.run(pipe.solve(PROMPT)), p, runner
 
 
@@ -121,12 +123,16 @@ def test_a3_unsupported_writer_content_is_removed_after_a_stop():
     assert r["stages"]["leak_check"]["status"] == "completed"
 
 
-def test_a3_finalizer_that_cannot_run_fails_closed():
+def test_a3_finalizer_out_of_budget_writes_approved_claims_verbatim():
+    # MP21 (M6): a finalization stop no longer loses approved work; nothing the writer
+    # composed survives, and every sentence is exactly an approved claim
     r, _, _ = run({"revision_worker": exhausted("revision_worker"),
                    "leak_checker": exhausted("leak_checker")})  # fmt: skip
-    assert r["outcome"]["team"] == "unavailable" and r["final_answer"] is None
+    assert r["outcome"]["team"] == "partial" and r["final_answer"]["answer"]
     assert "Success is guaranteed." not in r["final_text"]
     assert r["stages"]["leak_check"]["status"] == "failed"
+    assert "verbatim" in r["stages"]["leak_check"]["recovery"]
+    verbatim_ok(r)
     assert_invariant(r)
 
 
@@ -135,8 +141,11 @@ def test_a3_leak_checker_provider_error_withholds_everything():
         raise ProviderError("HTTP 503")
 
     r, _, _ = run({"revision_worker": exhausted("revision_worker"), "leak_checker": down})
-    assert r["outcome"]["team"] == "unavailable" and r["final_answer"] is None
-    assert all(x["reason"] == "leak check unavailable" for x in r["removed_sentences"])
+    # every sentence the writer composed is withheld; the approved claims are written verbatim
+    assert r["outcome"]["team"] == "partial"
+    withheld = [x for x in r["removed_sentences"] if x["reason"] == "leak check unavailable"]
+    assert withheld and {x["sentence"] for x in withheld} >= {"Success is guaranteed."}
+    verbatim_ok(r)
 
 
 def test_a4_provider_failure_after_verification_preserves_approved_work():
@@ -244,13 +253,36 @@ def test_a7_no_approved_claims_is_a_failed_mcp_job_not_an_answer():
 
 
 def test_a7_completed_run_where_nothing_survives_says_so():
+    # nothing approved at all (every claim refuted, revisions unchanged): an honest empty answer
+    def disagree(v):
+        return {"claim_id": _load(v["claim_json"])["id"], "verdict": "disagree", "reason": "no"}
+
+    r, _, _ = run({"comparer": disagree, "revision_worker": lambda v: {"claims": [
+        _load(v["claim_json"])]}, "specialist_worker": lambda v: {"claims": [], "gaps": [],
+        "messages": []}})  # fmt: skip
+    approved = [c for c in r["claim_trail"] if c["status"] == "accepted"]
+    assert not approved and r["outcome"]["team"] == "completed"
+    assert r["final_answer"]["answer"] == []
+    assert (
+        "No claims survived verification" in r["final_text"]
+        or r["final_answer"]["assumptions_section"]
+    )
+
+
+def test_m4_writer_and_leak_checker_keeping_nothing_cannot_lose_approved_claims():
     def none_supported(v):
         return {"results": [{"index": i["index"], "supported": False, "reason": "no"}
                             for i in _load(v["items_json"])]}  # fmt: skip
 
-    r, _, _ = run({"leak_checker": none_supported})
-    assert r["outcome"]["team"] == "completed" and r["final_answer"]["answer"] == []
-    assert "No claims survived verification" in r["final_text"]
+    for handlers in ({"leak_checker": none_supported},
+                     {"leak_checker": lambda v: {"results": []}},
+                     {"closed_book_writer": lambda v: {"answer": [{"sentence": "x", "claims": [
+                         "C999"]}], "assumptions_section": []}}):  # fmt: skip
+        r, _, _ = run(handlers)
+        assert r["final_answer"]["answer"], handlers
+        assert "no written sentence survived" in r["stages"]["leak_check"]["error"]
+        verbatim_ok(r)
+        assert_invariant(r)
 
 
 @pytest.mark.parametrize("bad", ["question_writer", "closed_book_writer", "comparer"])
@@ -331,7 +363,9 @@ def test_b4_trace_records_asker_recipient_responder_and_updated_claims():
     (route,) = r["gap_routing"]
     assert route == {"asker": "T1", "item": route["item"], "kind": "gap", "addressed_to": "lead",
                      "question": "What is the deadline?", "context": "lead",
-                     "answered_by": "gap_answerer", "status": "answered", "answer": "Friday"}  # fmt: skip
+                     "snapshot": {"claim_ids": [], "excluded_unsettled": []},
+                     "answered_by": "gap_answerer", "status": "answered", "answer": "Friday",
+                     "applied": True}  # fmt: skip
     first, rerun = [x for x in r["specialist_runs"] if x["task_id"] == "T1"]
     assert rerun["run"] == "rerun" and rerun["answers_received"][0]["answer"] == "Friday"
     assert rerun["superseded_claims"] == first["admitted_claims"]
@@ -796,3 +830,448 @@ def test_review_h1_harness_judges_partial_runs_as_degraded_never_unavailable(tmp
     t = rep["rows"][0]["arms"]["team"]
     assert harness.arm_outcome(t) == "failed" and t["judge_text"] is None
     assert t["unsupported"]["status"] == "not_run"
+
+
+# ================================================================ MP21: M6 finalization window
+
+
+def verbatim_ok(r):
+    """Every written sentence is exactly the text of the single claim it cites."""
+    t = trail(r)
+    fa = r["final_answer"]
+    for s in fa["answer"] + fa["assumptions_section"]:
+        assert len(s["claims"]) == 1 and s["sentence"] == t[s["claims"][0]]["claim"]["text"], s
+
+
+def test_m6_a_b_work_deadline_then_model_finalization_in_its_window():
+    # work stops at 0.3 s (revision hangs); the writer and leak checker run in their window
+    r, p, _ = run(provider=SlowOn({"revision_worker"}), deadline_s=0.3, finalize_by_s=3.0)
+    assert r["stopped"]["kind"] == "deadline" and r["outcome"]["team"] == "partial"
+    assert r["stages"]["write"]["status"] == "completed"
+    assert r["stages"]["leak_check"]["status"] == "completed"
+    assert r["stopped"]["stage"] == "revision"  # the hung call was cut at the work deadline
+    assert [q.name for q in p.requests][-2:] == ["closed_book_writer", "leak_checker"]
+    assert "Success is guaranteed." not in r["final_text"]  # the leak checker still ran
+    assert_invariant(r)
+
+
+def test_m6_c_slow_writer_cannot_overrun_the_window_and_approved_work_survives():
+    import time as _t
+
+    t0 = _t.perf_counter()
+    r, _, _ = run(provider=SlowOn({"closed_book_writer"}), finalize_by_s=0.4)
+    assert _t.perf_counter() - t0 < 3  # the 5 s writer was cut at the window
+    assert r["stopped"]["kind"] == "deadline" and "finalization window" in r["stopped"]["reason"]
+    assert r["outcome"]["team"] == "partial" and r["final_answer"]["answer"]
+    assert "verbatim" in r["stages"]["write"]["recovery"]
+    verbatim_ok(r)
+    assert_invariant(r)
+
+
+def test_m6_c_writer_json_retries_use_the_reserve_and_never_exceed_the_cap():
+    answered = 0
+    for max_calls in range(24, 44, 2):
+        r, p, runner = run({"closed_book_writer": lambda v: "not json",
+                            "leak_checker": lambda v: "not json"}, max_calls=max_calls)  # fmt: skip
+        assert runner.usage.provider_request_attempts <= max_calls
+        assert len(p.requests) <= max_calls
+        if r["final_answer"]:
+            answered += 1
+            verbatim_ok(r)  # neither model stage produced usable output
+        assert_invariant(r)
+    assert answered >= 5  # most budgets decided claims: the check above was exercised
+
+
+class TransportRetries(MockProvider):
+    """Each call to `names` makes `n` HTTP attempts (n - 1 failed transport retries)."""
+
+    def __init__(self, names, n=3, handlers=None):
+        super().__init__(handlers)
+        self.names, self.n = set(names), n
+
+    async def complete(self, req):
+        if req.name in self.names:
+            for _ in range(self.n - 1):
+                req.before_send()  # counted against the cap like any attempt
+                self.requests.append(req)
+        return await super().complete(req)
+
+
+def test_m6_d_transport_retries_count_and_exhaust_the_reserve_safely():
+    full, _, _ = run()
+    for extra in (0, 2, 4):
+        max_calls = full["usage"]["provider_request_attempts"] + extra
+        prov = TransportRetries({"closed_book_writer", "leak_checker"}, n=4,
+                                handlers={"closed_book_writer": lambda v: "not json"})  # fmt: skip
+        r, p, runner = run(provider=prov, max_calls=max_calls)
+        assert runner.usage.provider_request_attempts <= max_calls
+        assert runner.usage.provider_request_attempts == len(p.requests)  # all counted
+        assert r["final_answer"]["answer"]  # approved work survived the exhausted reserve
+        verbatim_ok(r)
+        assert_invariant(r)
+
+
+def test_m6_e_leak_checker_failure_withholds_every_written_sentence():
+    def down(v):
+        raise ProviderError("HTTP 503")
+
+    r, _, _ = run({"leak_checker": down})
+    assert r["stages"]["leak_check"]["status"] == "failed"
+    withheld = {x["sentence"] for x in r["removed_sentences"]}
+    assert "Success is guaranteed." in withheld and "Success is guaranteed." not in r["final_text"]
+    verbatim_ok(r)
+    assert_invariant(r)
+
+
+def test_m6_f_no_approved_claims_is_unavailable_even_with_a_window():
+    r, _, _ = run(provider=SlowOn({"specialist_worker"}), deadline_s=0.2, finalize_by_s=3.0)
+    assert r["outcome"]["team"] == "unavailable" and r["final_answer"] is None
+    assert_invariant(r)
+
+
+def test_m6_g_external_termination_during_finalization_leaves_an_interrupted_trace():
+    gate = asyncio.Event()
+
+    class HoldWriter(MockProvider):
+        async def complete(self, req):
+            if req.name == "closed_book_writer":
+                gate.set()
+                await asyncio.sleep(60)
+            return await super().complete(req)
+
+    svc = JobService(make_settings(), provider=HoldWriter(), store=Store(":memory:"))
+
+    async def go():
+        env = await svc.start("solve", PROMPT)
+        await asyncio.wait_for(gate.wait(), 10)
+        for task in list(svc._tasks):  # what a shutdown does: cancel the running jobs
+            task.cancel()
+        await asyncio.gather(*svc._tasks, return_exceptions=True)
+        return svc.trace(env["job_id"])
+
+    t = asyncio.run(go())
+    assert t["status"] == "interrupted" and t["result"] is None
+    p = t["partial_result"]
+    assert p["stages"]["write"]["status"] == "failed"  # it was running: reported, not hidden
+    assert any(c["status"] == "accepted" for c in p["claim_trail"])  # what was approved is kept
+    assert "final_answer" not in p or p["final_answer"] is None
+
+
+def test_m6_server_sets_both_deadlines_inside_the_hard_timeout():
+    from seed_chain.pipeline import finalize_deadline
+
+    svc = JobService(make_settings(), provider=MockProvider(), store=Store(":memory:"))
+    pipe = svc._pipeline("job-x")
+    assert (pipe.deadline_s, pipe.finalize_by_s) == (675.0, 895.0)
+    assert 0 < pipe.deadline_s < pipe.finalize_by_s < svc.s.job_timeout_s
+    assert finalize_deadline(0.5) == 0.475 and finalize_deadline(10_000) == 9_995
+
+
+# ================================================================ MP21: L4 same-layer snapshot
+
+
+def layer_world(t1_rerun_fails=False, cycle=False):
+    """T1 and T2 share a layer; T3 depends on both. T1 asks the lead (and is re-run with the
+    answer); T2 asks T1 (whose claims that re-run replaces)."""
+    contexts = {}
+
+    def specialist(v):
+        t = _load(v["task_json"])
+        got = _load(v["peer_answers_json"])
+        cid = v["claim_ids"][0]
+        if t["id"] == "T1":
+            if got:
+                if t1_rerun_fails:
+                    raise ProviderError("HTTP 503")
+                return {"claims": [_claim(cid, "T1", "The batch size is 7.", "fact", "given")],
+                        "gaps": [], "messages": []}  # fmt: skip
+            gap = {"id": "G1", "asked_by": "T1", "question": "What batch size is required?",
+                   "why_needed": "x", "route": "lead"}  # fmt: skip
+            msgs = ([{"from": "T1", "to": "T2", "type": "ask", "body": "What do you need?"}]
+                    if cycle else [])  # fmt: skip
+            return {"claims": [_claim(cid, "T1", "The batch size is not stated.", "fact",
+                                      "given")], "gaps": [gap], "messages": msgs}  # fmt: skip
+        if t["id"] == "T2":
+            if got:
+                return {"claims": [_claim(cid, "T2", "Plan uses the confirmed batch size.",
+                                          "fact", "derivation")], "gaps": [], "messages": []}  # fmt: skip
+            return {"claims": [_claim(cid, "T2", "Plan awaits the batch size.", "fact",
+                                      "derivation")], "gaps": [],
+                    "messages": [{"from": "T2", "to": "T1", "type": "ask",
+                                  "body": "What batch size did you establish?"}]}  # fmt: skip
+        contexts["T3_deps"] = [d["text"] for d in _load(v["dependency_claims_json"])]
+        return {"claims": [_claim(cid, "T3", "Ship in batches.", "recommendation", "derivation")],
+                "gaps": [], "messages": []}  # fmt: skip
+
+    def gap_answerer(v):
+        q = _unwrap(v["question"])
+        contexts.setdefault("asked", []).append(
+            {
+                "asker": v["asker"],
+                "responder": v["responder"],
+                "question": q,
+                "claims": _load(v["context_json"])["claims"],
+            }  # fmt: skip
+        )
+        return {"from": v["responder"], "to": v["asker"], "type": "answer",
+                "body": "Batch size 7." if "required" in q else "It is 7."}  # fmt: skip
+
+    handlers = {"lead_planner": plan_of(task("T1"), task("T2"), task("T3", ["T1", "T2"])),
+                "claim_extractor": no_claims, "specialist_worker": specialist,
+                "gap_answerer": gap_answerer}  # fmt: skip
+    return handlers, contexts
+
+
+def _unwrap(v):
+    return mock._unwrap(v)
+
+
+def test_l4_a_b_c_peer_answer_comes_from_the_peers_final_claims():
+    handlers, ctx = layer_world()
+    r, _, _ = run(handlers)
+    t2 = next(a for a in ctx["asked"] if a["asker"] == "T2")
+    assert t2["responder"] == "T1"
+    assert t2["claims"] == ["The batch size is 7."]  # after T1's re-run, never the first run
+    order = [a["asker"] for a in ctx["asked"]]
+    assert order == ["T1", "T2"]  # T2 waited for T1's wave
+    assert_invariant(r)
+
+
+def test_l4_d_downstream_task_receives_only_final_claims():
+    handlers, ctx = layer_world()
+    run(handlers)
+    assert sorted(ctx["T3_deps"]) == ["Plan uses the confirmed batch size.",
+                                      "The batch size is 7."]  # fmt: skip
+
+
+def test_l4_e_trace_names_the_snapshot_and_the_responders_run():
+    handlers, _ = layer_world()
+    r, _, _ = run(handlers)
+    t1_route, t2_route = r["gap_routing"]
+    t1_rerun = next(x for x in r["specialist_runs"] if x["task_id"] == "T1" and x["run"] == "rerun")
+    assert t2_route["context"] == "T1" and t2_route["responder_run"] == "rerun"
+    assert t2_route["snapshot"]["claim_ids"] == t1_rerun["admitted_claims"]
+    assert t1_route["applied"] is True and t2_route["applied"] is True
+    # T1 asked the lead while T2 was still waiting: T2's first-run claims were kept out
+    assert t1_route["snapshot"]["excluded_unsettled"] == ["T2"]
+
+
+def test_l4_f_failed_rerun_stays_unresolved_and_is_not_presented_as_an_update():
+    handlers, ctx = layer_world(t1_rerun_fails=True)
+    r, _, _ = run(handlers)
+    t1_route = next(x for x in r["gap_routing"] if x["asker"] == "T1")
+    assert t1_route["status"] == "answered" and t1_route["applied"] is False
+    assert any(g["question"] == "What batch size is required?" for g in r["open_gaps"])
+    t2 = next(a for a in ctx["asked"] if a["asker"] == "T2")
+    assert t2["claims"] == ["The batch size is not stated."]  # T1's restored, actual claims
+    t2_route = next(x for x in r["gap_routing"] if x["asker"] == "T2")
+    assert t2_route["responder_run"] == "initial"  # honest: the answer rests on the first run
+    assert_invariant(r)
+
+
+def test_l4_cycle_peers_waiting_on_each_other_get_no_answer_from_each_other():
+    handlers, ctx = layer_world(cycle=True)
+    r, _, _ = run(handlers)
+    peer = [x for x in r["gap_routing"] if x["context"] in ("T1", "T2")]
+    assert len(peer) == 2 and all("waiting for answers" in x["status"] for x in peer)
+    assert all(a["responder"] == "lead" for a in ctx["asked"])  # only the lead question ran
+    assert_invariant(r)
+
+
+# ================================================================ MP21: L7, L9, envelope
+
+
+def test_l7_merged_provenance_survives_the_mcp_store_and_reaches_the_reviser():
+    handlers = {"specialist_worker": specialist_says("Three batches of 7 units give 22 units.",
+                                                     expr="3 * 7")}  # fmt: skip
+    svc = JobService(make_settings(), provider=MockProvider(handlers), store=Store(":memory:"))
+
+    async def go():
+        env = await svc.start("solve", PROMPT)
+        while not svc.store.get(env["job_id"])["done"]:
+            await asyncio.sleep(0.01)
+        return svc.trace(env["job_id"], "claim_trail")
+
+    page = asyncio.run(go())
+    items = page.get("items") or page.get("claim_trail") or page["result"]["claim_trail"]
+    c = next(x for x in items if x["versions"][0]["text"].endswith("22 units."))
+    (m,) = c["merged_from"]
+    assert (m["origin"], m["task_id"], m["claim"]["evidence"]["expression"]) == (
+        "specialist", "T2", "3 * 7")  # fmt: skip
+    rev = next(e for e in c["events"] if e["stage"] == "revision")
+    assert rev["feedback"]["also_asserted_by"] == ["T2"]
+
+
+def test_l9_a_failed_draft_leaves_no_planner_call_running():
+    seen = {"planner_done": False}
+
+    class SlowPlanner(MockProvider):
+        async def complete(self, req):
+            if req.name == "lead_planner":
+                await asyncio.sleep(0.2)
+                seen["planner_done"] = True
+            return await super().complete(req)
+
+    def down(v):
+        raise ProviderError("HTTP 503")
+
+    s = make_settings()
+    p = SlowPlanner({"generalist_answer": down})
+    runner = Runner(p, s.model, max_calls=300)
+
+    async def go():
+        with pytest.raises(ProviderError):
+            await Pipeline(runner, s).solve(PROMPT)
+        return seen["planner_done"], len(runner.usage.call_log)
+
+    done, logged = asyncio.run(go())
+    assert done and logged == 2  # both calls settled before solve() raised: usage is complete
+
+
+def test_envelope_names_a_partial_outcome():
+    svc = JobService(make_settings(), provider=MockProvider(
+        {"revision_worker": exhausted("revision_worker")}), store=Store(":memory:"))  # fmt: skip
+
+    async def go():
+        env = await svc.start("solve", PROMPT)
+        while not svc.store.get(env["job_id"])["done"]:
+            await asyncio.sleep(0.01)
+        return svc.envelope(env["job_id"])
+
+    env = asyncio.run(go())
+    assert env["status"] == "completed" and env["outcome"] == "partial"
+    assert env["result"]["status"] == "incomplete" and env["result"]["stopped"]["kind"] == "budget"
+
+
+# ================================================================ MP21: second review
+
+
+def test_review2_m1_a_failed_rerun_does_not_restore_a_peers_superseded_state():
+    """T1 and T2 share a wave (both ask the lead). T2's re-run succeeds; T1's fails. T2's
+    first-run decision and merged duplicate must not come back."""
+
+    def specialist(v):
+        t = _load(v["task_json"])
+        got = _load(v["peer_answers_json"])
+        cid = v["claim_ids"][0]
+        gap = {"id": "G1", "asked_by": t["id"], "question": f"Question of {t['id']}?",
+               "why_needed": "x", "route": "lead"}  # fmt: skip
+        if t["id"] == "T1":
+            if got:
+                raise ProviderError("HTTP 503")
+            return {"claims": [_claim(cid, "T1", "T1 first.", "fact", "given")], "gaps": [gap],
+                    "messages": []}  # fmt: skip
+        if t["id"] == "T2":
+            if got:
+                return {"claims": [_claim(cid, "T2", "T2 final.", "fact", "given")], "gaps": [],
+                        "messages": [{"from": "T2", "to": "all", "type": "decision",
+                                      "body": "T2 decision after the answer."}]}  # fmt: skip
+            return {"claims": [_claim(cid, "T2", "15% of 120 is 18.", "number", "calculation",
+                                      "120 * 0.15")], "gaps": [gap],
+                    "messages": [{"from": "T2", "to": "all", "type": "decision",
+                                  "body": "T2 stale first-run decision."}]}  # fmt: skip
+        return {"claims": [], "gaps": [], "messages": []}
+
+    def extractor(v):
+        return {"claims": [_claim("C1", "T1", "15% of 120 is 18.", "number", "calculation",
+                                  "120 * 0.15")]}  # fmt: skip
+
+    r, _, _ = run({"lead_planner": plan_of(task("T1"), task("T2"), task("T3", ["T1", "T2"])),
+                   "claim_extractor": extractor, "specialist_worker": specialist,
+                   "gap_answerer": lambda v: {"from": "lead", "to": v["asker"], "type": "answer",
+                                              "body": "An answer."}})  # fmt: skip
+    assert "T2: T2 stale first-run decision." not in r["decisions"]
+    assert "T2: T2 decision after the answer." in r["decisions"]
+    draft = next(c for c in r["claim_trail"] if c["origin"] == "baseline")
+    assert [m["task_id"] for m in draft["merged_from"]] == []  # T2's superseded merge stays gone
+    assert "T1 first." in [c["claim"]["text"] for c in r["claim_trail"]]  # T1's own kept
+
+
+def test_review2_m2_a_dependant_of_an_undecided_claim_is_not_written():
+    def extractor(v):
+        a = _claim("C1", "T1", "15% of 120 is 18.", "number", "calculation", "120 * 0.15")
+        b = _claim("C2", "T1", "The discount is applied.", "fact", "derivation")
+        b["evidence"]["depends_on"] = ["C1"]
+        return {"claims": [b, a]}  # C2 is verified first; the budget stops before C1
+
+    for max_calls in range(10, 24):
+        r, _, _ = run({"claim_extractor": extractor}, ablations=("no_specialists",),
+                      max_calls=max_calls)  # fmt: skip
+        t = trail(r)
+        if t["C1"]["status"] == "pending":
+            assert t["C2"]["status"] in ("pending", "rejected"), max_calls
+            assert "discount is applied" not in r["final_text"]
+        assert_invariant(r)
+
+
+def test_review2_l2_l3_lead_and_peer_contexts_hold_only_settled_own_material():
+    handlers, ctx = layer_world()
+    first = handlers["specialist_worker"]
+
+    def with_decision(v):  # T2, still waiting in the first wave, issues a decision
+        out = first(v)
+        if _load(v["task_json"])["id"] == "T2" and not _load(v["peer_answers_json"]):
+            out["messages"].append({"from": "T2", "to": "all", "type": "decision",
+                                    "body": "Use T2's unsettled rule."})  # fmt: skip
+        return out
+
+    seen = []
+    real = handlers["gap_answerer"]
+
+    def answerer(v):
+        seen.append(_load(v["context_json"]))
+        return real(v)
+
+    def extractor(v):  # a draft claim assigned to T1 must not be presented as T1's own
+        return {"claims": [_claim("C1", "T1", "Draft says the size is 9.", "fact", "given")]}
+
+    r, _, _ = run({**handlers, "specialist_worker": with_decision, "gap_answerer": answerer,
+                   "claim_extractor": extractor})  # fmt: skip
+    lead_ctx = seen[0]  # T1's question to the lead, while T2 was still in flux
+    assert all("unsettled rule" not in d for d in lead_ctx["decisions"])
+    peer_ctx = seen[1]  # T2's question to T1
+    assert "Draft says the size is 9." not in peer_ctx["claims"]
+
+
+def test_review2_l4_gaps_left_by_a_stopped_communication_round_stay_open():
+    handlers, _ = layer_world()
+    r, _, _ = run({**handlers, "gap_answerer": exhausted("gap_answerer")})
+    assert r["stopped"]["stage"] == "communication"
+    assert "What batch size is required?" in [g["question"] for g in r["open_gaps"]]
+
+
+def test_review2_l7_deadlines_must_be_in_order():
+    s = make_settings()
+    with pytest.raises(ValueError):
+        Pipeline(Runner(MockProvider(), s.model), s, deadline_s=10, finalize_by_s=5)
+    tiny = JobService(make_settings(job_timeout_s=10), provider=MockProvider(),
+                      store=Store(":memory:"))  # fmt: skip
+    tiny.s.model.timeout_s = 1.0  # 2 x timeout_s is shorter than the finalization margin
+    pipe = tiny._pipeline("job-y")
+    assert pipe.deadline_s <= pipe.finalize_by_s < tiny.s.job_timeout_s
+
+
+def test_review2_m5_an_unfinished_jobs_partial_result_says_it_is_no_answer():
+    from seed_chain.server import JobService as _JS
+
+    async def go():
+        gate = asyncio.Event()
+
+        class Hold(MockProvider):
+            async def complete(self, req):
+                if req.name == "specialist_worker":
+                    gate.set()
+                    await asyncio.sleep(60)
+                return await super().complete(req)
+
+        svc = _JS(make_settings(), provider=Hold(), store=Store(":memory:"))
+        env = await svc.start("solve", PROMPT)
+        await asyncio.wait_for(gate.wait(), 10)
+        for task_ in list(svc._tasks):
+            task_.cancel()
+        await asyncio.gather(*svc._tasks, return_exceptions=True)
+        return svc.trace(env["job_id"])
+
+    p = asyncio.run(go())["partial_result"]
+    assert p["outcome"]["team"] == "unavailable" and p["final_answer"] is None
+    assert p["final_text"].startswith("No verified answer") and p["baseline_answer"]

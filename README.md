@@ -152,6 +152,7 @@ limit give `{"error": "..."}` in plain language and create no job.
   "planner_output": {}, "extractor_output": {}, "specialist_runs": [], "consistency_runs": [],
   "writer_output": {}, "leak_check": {},
   "outcome": {"team": "completed"},       // or "partial" (stopped early; approved claims only)
+                                          // a completed solve job's envelope repeats it as "outcome"
   "stopped": null,                        // or {"kind": "budget"|"deadline"|..., "reason": "...", "stage": "..."}
   "fallback": null,                       // always null: the draft is never returned as the answer
   "warnings": [], "usage": {"calls": 38, "prompt_tokens": 0, "completion_tokens": 0,

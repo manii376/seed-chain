@@ -20,7 +20,7 @@ from starlette.responses import PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from seed_chain.config import Settings, load_settings
-from seed_chain.pipeline import InputError, Pipeline, work_deadline
+from seed_chain.pipeline import InputError, Pipeline, finalize_deadline, work_deadline
 from seed_chain.provider import BudgetExceeded, Provider, ProviderError, Runner, make_provider
 from seed_chain.search import SearchTool, make_search
 from seed_chain.store import DailyLimitReached, Store
@@ -104,7 +104,8 @@ class JobService:
             self.search,
             on_event=lambda st, p: self.store.event(job_id, st, p),
             # stop launching work early enough that finalization fits inside job_timeout_s
-            deadline_s=work_deadline(self.s.job_timeout_s, self.s.model.timeout_s),
+            deadline_s=(work := work_deadline(self.s.job_timeout_s, self.s.model.timeout_s)),
+            finalize_by_s=max(work, finalize_deadline(self.s.job_timeout_s)),
         )
 
     @staticmethod
@@ -181,6 +182,9 @@ class JobService:
         if job["status"] == "completed":
             view = bounded(job, self.s.max_trace_bytes)
             out["result"] = view["result"]
+            team = ((view["result"] or {}).get("outcome") or {}).get("team")
+            if team:  # "partial": stopped early, only verified claims were written
+                out["outcome"] = team
             if "truncated" in view:
                 out["truncated"] = view["truncated"]
         elif job["done"]:

@@ -1,6 +1,6 @@
 # Seed Chain evaluation protocol (three arms, double-order blind judging)
 
-Protocol version `three-arm-double-order-v2`, implemented in `seed_chain/evaluation/harness.py`,
+Protocol version `three-arm-double-order-v3` (v3: Phase A team outcomes, see section 9), implemented in `seed_chain/evaluation/harness.py`,
 `seed_chain/evaluation/equal_budget.py` (arm C), `seed_chain/evaluation/prereg.py`
 (preregistration gate) and `seed_chain/identity.py` (provider and model identity).
 
@@ -434,7 +434,7 @@ These have not been run.
 | Workload | 6 tasks, 24 claims, 120 request attempts per job, 2 revisions, 1 communication round, 2 retries |
 | Token-budget-matched baseline | `token-budget-matched-v2`, exact 5% tolerance, 1 selector attempt (reserved), at most 60 candidates, selector prompt at most 30,000 tokens |
 | Judge | `google/gemini-3.8-flash`, `google-ai-studio`, reasoning low, 8192 tokens, its own key B, labels `Answer 1`/`Answer 2` |
-| Judging | `three-arm-double-order-v2`, both orders for every pair |
+| Judging | `three-arm-double-order-v3`, both orders for every pair |
 | Benchmark | preregistered as in section 10 |
 
 **Blocked until:** OpenRouter keys A and B exist with credit limits and auto-recharge off, live
