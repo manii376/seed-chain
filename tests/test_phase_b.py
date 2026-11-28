@@ -168,7 +168,7 @@ def test_settings_read_the_verifier_model_and_never_reuse_a_key_on_another_endpo
 def test_job_service_wires_the_verifier_provider():
     s = make_settings()
     s.verifier_model = ModelConfig(provider="mock", model="verifier-model")
-    svc = JobService(s, provider=MockProvider(), store=Store(":memory:"))
+    svc = JobService(s, provider=MockProvider(), store=Store(":memory:"), verifier=MockProvider())
     runner = svc._pipeline("job-v").r
     assert set(runner.overrides) == {"blind_verifier"}
     assert runner.overrides["blind_verifier"][1].model == "verifier-model"
@@ -500,3 +500,214 @@ def test_review_m4_live_smoke_reassembles_a_bounded_trace():
     assert job["events"] == full["events"] and "truncated" not in job
     s = live.summarise("factual", job)
     assert s["calls"] == len(full["result"]["usage"]["call_log"])
+
+
+# ================================================================ MP22.1 corrective review fixes
+
+OLLAMA = "http://localhost:11434/v1"
+HOSTED = "https://openrouter.ai/api/v1"
+
+
+def _cfg(model, url=HOSTED, **kw):
+    return ModelConfig(provider="openai", base_url=url, model=model, **kw)
+
+
+# ---- finding 1: each side's model name is read under its own endpoint's rules
+
+
+def test_mp221_same_model_both_ollama():
+    team = _cfg("llama3.2", OLLAMA)
+    one, other = _cfg("qwen3:4b", OLLAMA), _cfg("qwen3:4b", "http://gpu-box:11434/v1")
+    assert prov.same_model(team, one, "llama3.2:latest") is True  # Ollama: name == name:latest
+    assert prov.same_model(team, one, "qwen3:4b") is False  # one server: different models
+    assert prov.same_model(team, other, "llama3.2:latest") is True
+    assert prov.same_model(team, other, "qwen3:4b") is None  # names are per-server aliases
+
+
+def test_mp221_same_model_team_hosted_verifier_ollama_is_unknown():
+    team, ver = _cfg("qwen/qwen3-14b"), _cfg("qwen3:14b", OLLAMA)
+    assert prov.same_model(team, ver, "qwen3:14b") is None  # different naming schemes
+    assert prov.same_model(team, ver, "qwen/qwen3-14b:latest") is None  # no alias on hosted
+
+
+def test_mp221_same_model_team_ollama_verifier_hosted_is_unknown():
+    team, ver = _cfg("llama3.2", OLLAMA), _cfg("llama3.2")
+    # the old code applied the team's Ollama rule to the hosted reply and answered True
+    assert prov.same_model(team, ver, "llama3.2:latest") is None
+    assert prov.same_model(team, ver, "llama3.2") is None
+
+
+def test_mp221_same_model_missing_reported_identity_is_unknown():
+    for team, ver in [(_cfg("a", OLLAMA), _cfg("b", OLLAMA)), (_cfg("a"), _cfg("b")),
+                      (_cfg("a"), _cfg("a", OLLAMA))]:  # fmt: skip
+        assert prov.same_model(team, ver, None) is None
+
+
+def test_mp221_same_model_hosted_endpoints():
+    team = _cfg("qwen/qwen3-14b")
+    assert prov.same_model(team, team, "qwen/qwen3-14b-04-28") is True  # dated snapshot
+    assert prov.same_model(team, team, "google/gemini-3.8-flash") is False  # one endpoint
+    other = _cfg("google/gemini-3.8-flash", "https://api.other.test/v1")
+    assert prov.same_model(team, other, "google/gemini-3.8-flash") is None  # ids differ per host
+    assert prov.same_model(team, _cfg("x", "https://api.other.test/v1"), "qwen/qwen3-14b") is True
+
+
+def test_mp221_pipeline_reads_the_verifier_under_the_verifiers_config():
+    s = make_settings()
+    team_cfg = ModelConfig(provider="mock", base_url=OLLAMA, model="llama3.2")
+    ver_cfg = ModelConfig(provider="mock", base_url=HOSTED, model="llama3.2")
+    runner = Runner(Tagged("llama3.2:latest"), team_cfg,
+                    overrides={"blind_verifier": (Tagged("llama3.2:latest"), ver_cfg)})  # fmt: skip
+    r = asyncio.run(Pipeline(runner, s).solve(PROMPT))
+    flags = {e["verifier"]["same_model_as_author"] for c in r["claim_trail"]
+             for e in c["events"] if e["stage"] == "verify" and "verifier" in e}  # fmt: skip
+    assert flags == {None}  # Ollama team, hosted verifier: not comparable, never True
+
+
+# ---- finding 2: the provider's own config and the runner's config must be the same config
+
+
+def _override(p, c):
+    return Runner(MockProvider(), make_settings().model, overrides={"blind_verifier": (p, c)})
+
+
+def test_mp221_matching_provider_config_pair_is_accepted():
+    c = _cfg("v", "http://v.test/v1", api_key="k")
+    assert _override(OpenAICompatibleProvider(c), c.model_copy(deep=True)).overrides
+    assert _override(MockProvider(), c).overrides  # a mock has no transport config to compare
+
+
+def test_mp221_different_model_is_refused():
+    with pytest.raises(ValueError, match="model"):
+        _override(OpenAICompatibleProvider(_cfg("v")), _cfg("other"))
+
+
+def test_mp221_same_model_different_base_url_is_refused():
+    with pytest.raises(ValueError, match="base_url"):
+        _override(OpenAICompatibleProvider(_cfg("v", "http://a.test/v1")),
+                  _cfg("v", "http://b.test/v1"))  # fmt: skip
+
+
+def test_mp221_same_model_incompatible_config_is_refused_without_leaking_secrets():
+    p = OpenAICompatibleProvider(_cfg("v", api_key="sk-transport-secret"))
+    with pytest.raises(ValueError) as e:
+        _override(p, _cfg("v", api_key="sk-recorded-secret"))
+    assert "api_key" in str(e.value) and "secret" not in str(e.value)
+    for field, val in [("provider", "mock"), ("provider_order", ["other/fp8"]),
+                       ("timeout_s", 1.0), ("price_in_per_mtok", 9.0)]:  # fmt: skip
+        with pytest.raises(ValueError, match=field):
+            _override(
+                OpenAICompatibleProvider(_cfg("v")), _cfg("v").model_copy(update={field: val})
+            )
+
+
+# ---- finding 3: each call priced at its own config's prices, or unknown
+
+TEAM_PRICED = ModelConfig(provider="mock", model="team-model", price_in_per_mtok=1.0,
+                          price_out_per_mtok=2.0)  # fmt: skip
+
+
+def _priced_run(ver_cfg, ver=None):
+    over = {"blind_verifier": (ver or Tagged(ver_cfg.model), ver_cfg)} if ver_cfg else None
+    runner = Runner(Tagged("team-model"), TEAM_PRICED, overrides=over)
+    asyncio.run(Pipeline(runner, make_settings()).solve(PROMPT))
+    return runner
+
+
+def test_mp221_cost_all_calls_on_one_priced_config():
+    for over in (None, TEAM_PRICED.model_copy(deep=True)):  # an override equal to the team's
+        r = _priced_run(over)
+        u = r.usage
+        assert u.prompt_tokens > 0 and u.calls_without_usage == 0
+        assert r.cost_usd() == pytest.approx((u.prompt_tokens + 2 * u.completion_tokens) / 1e6)
+
+
+def test_mp221_cost_same_model_different_endpoint_is_unknown():
+    ver = ModelConfig(provider="mock", base_url="http://elsewhere.test/v1", model="team-model")
+    assert _priced_run(ver).cost_usd() is None  # the team's prices are not the other endpoint's
+
+
+def test_mp221_cost_different_model_is_unknown():
+    assert _priced_run(ModelConfig(provider="mock", model="v")).cost_usd() is None
+
+
+def test_mp221_cost_missing_token_usage_is_unknown_not_zero():
+    class NoUsage(Tagged):
+        async def complete(self, req):
+            c = await super().complete(req)
+            c.usage_reported = False
+            return c
+
+    priced = ModelConfig(provider="mock", model="v", price_in_per_mtok=1.0, price_out_per_mtok=1.0)
+    r = _priced_run(priced, ver=NoUsage("v"))
+    assert r.usage.calls_without_usage > 0 and r.cost_usd() is None
+
+
+def test_mp221_cost_separate_verifier_pricing():
+    ver = ModelConfig(provider="mock", model="v", price_in_per_mtok=10.0, price_out_per_mtok=20.0)
+    r = _priced_run(ver)
+    bv = [c["agent"] == "blind_verifier" for c in r.usage.call_log]
+    want = sum(c["prompt_tokens"] * (10.0 if v else 1.0) + c["completion_tokens"] * (20.0 if v else 2.0)
+               for c, v in zip(r.usage.call_log, bv, strict=True)) / 1e6  # fmt: skip
+    assert any(bv) and want > 0 and r.cost_usd() == pytest.approx(want)
+
+
+def test_mp221_verifier_never_inherits_team_prices(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for k in [k for k in __import__("os").environ if k.startswith("SEED_")]:
+        monkeypatch.delenv(k)
+    monkeypatch.setenv("SEED_PRICE_IN_PER_MTOK", "1")
+    monkeypatch.setenv("SEED_PRICE_OUT_PER_MTOK", "2")
+    monkeypatch.setenv("SEED_VERIFIER_MODEL", "verifier-model")
+    v = load_settings().verifier_model
+    assert (v.price_in_per_mtok, v.price_out_per_mtok) == (None, None)
+    monkeypatch.setenv("SEED_VERIFIER_PRICE_IN_PER_MTOK", "3")
+    monkeypatch.setenv("SEED_VERIFIER_PRICE_OUT_PER_MTOK", "4")
+    v = load_settings().verifier_model
+    assert (v.price_in_per_mtok, v.price_out_per_mtok) == (3.0, 4.0)
+
+
+# ---- lifecycle and injection
+
+
+def test_mp221_job_service_closes_the_clients_it_built():
+    s = make_settings()
+    s.model = _cfg("team-model", "http://team.test/v1")
+    s.verifier_model = _cfg("verifier-model", "http://verifier.test/v1")
+    svc = JobService(s, store=Store(":memory:"))
+    assert isinstance(svc.verifier, OpenAICompatibleProvider)
+    asyncio.run(svc.aclose())
+    assert svc.provider._client.is_closed and svc.verifier._client.is_closed
+
+
+def test_mp221_injected_mock_never_builds_a_real_verifier():
+    s = make_settings()
+    s.verifier_model = _cfg("verifier-model", "https://api.hosted.test/v1", api_key="k")
+    svc = JobService(s, provider=MockProvider(), store=Store(":memory:"))
+    assert svc.verifier is None and svc._pipeline("j").r.overrides == {}
+    with pytest.raises(ValueError, match="verifier_model"):
+        JobService(make_settings(), provider=MockProvider(), store=Store(":memory:"),
+                   verifier=MockProvider())  # fmt: skip
+
+
+def test_mp221_malformed_then_good_reply_leaves_usage_unknown():
+    replies = iter([httpx.Response(200, content=b"not json"), httpx.Response(200, json={
+        "model": "m", "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 1}})])  # fmt: skip
+    p = OpenAICompatibleProvider(_cfg("m", "http://x.test/v1"), max_retries=1)
+    p._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: next(replies)))
+    c = asyncio.run(p.complete(prov.LLMRequest("t", "s", "u", 0.0, 10)))
+    assert c.text == "ok" and c.usage_reported is False and c.cost is None  # attempt 1 billed?
+
+
+def test_mp221_cost_capped_unsent_call_is_priced_at_zero_and_verifier_at_own_rates():
+    ver = ModelConfig(provider="mock", base_url="http://elsewhere.test/v1", model="team-model",
+                      price_in_per_mtok=5.0, price_out_per_mtok=5.0)  # fmt: skip
+    r = _priced_run(ver)
+    log_ = r.usage.call_log
+    want = sum(c["prompt_tokens"] * (5.0 if c["agent"] == "blind_verifier" else 1.0)
+               + c["completion_tokens"] * (5.0 if c["agent"] == "blind_verifier" else 2.0)
+               for c in log_) / 1e6  # fmt: skip
+    assert r.cost_usd() == pytest.approx(want)
+    log_.append({"agent": "writer", "prompt_tokens": None, "completion_tokens": None})
+    assert r.cost_usd() == pytest.approx(want)  # capped before sending: nothing billed

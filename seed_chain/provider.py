@@ -147,6 +147,9 @@ class OpenAICompatibleProvider:
         self.max_retries = max_retries
         self._client = httpx.AsyncClient(timeout=cfg.timeout_s)
 
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
     def openrouter_fields(self) -> dict[str, Any] | None:
         """Routing and reasoning for OpenRouter; None for any other server (documented: they are
         OpenRouter-specific, so a local Ollama or vLLM never receives them)."""
@@ -249,6 +252,8 @@ class OpenAICompatibleProvider:
                         RecursionError,
                     ):
                         last = "malformed response"
+                        # a 200 was likely billed, but its usage could not be read: unknown
+                        billed["cost_ok"] = billed["usage_ok"] = False
                 else:
                     reason = HTTP_REASONS.get(r.status_code)
                     last = f"HTTP {r.status_code}" + (f": {reason}" if reason else "")
@@ -385,6 +390,33 @@ def model_matches(requested: str, returned: str, *, ollama: bool = False) -> boo
     return returned.startswith(requested) and valid_snapshot_suffix(returned[len(requested) :])
 
 
+def same_model(author: ModelConfig, verifier: ModelConfig, reported: str | None) -> bool | None:
+    """Whether the model a verifier reply named is the authors' configured model, each name read
+    under its own endpoint's naming rules. None (unknown) when the reply named no model, or the
+    two endpoints name models differently (Ollama `name:tag` vs a hosted id) or are different
+    hosted endpoints whose ids differ, or different Ollama servers whose names differ (Ollama
+    names are local aliases), since then a different name does not prove a different model.
+    The reported name is the server's own claim; nothing here verifies the weights."""
+    if reported is None:
+        return None
+    ollama = is_ollama(author)
+    if ollama != is_ollama(verifier):
+        return None
+    same_endpoint = (author.provider, author.base_url) == (verifier.provider, verifier.base_url)
+    if same_endpoint:
+        return model_matches(author.model, reported, ollama=ollama)
+    return True if model_matches(author.model, reported, ollama=ollama) else None
+
+
+def _config_mismatch(provider: Any, cfg: ModelConfig) -> list[str]:
+    """Names (never values: one may be a key) of the fields where a provider's own config, the
+    one its transport uses, differs from the config the runner records and prices with."""
+    own = getattr(provider, "cfg", None)
+    if not isinstance(own, ModelConfig):  # e.g. a mock provider: no transport config to compare
+        return []
+    return [f for f in ModelConfig.model_fields if getattr(own, f) != getattr(cfg, f)]
+
+
 def _billed_completion(
     billed: dict[str, Any], attempts: int, routing: dict[str, Any] | None
 ) -> Completion | None:
@@ -467,8 +499,11 @@ class Runner:
         # call log; each call records the model it requested and the model the reply names
         self.overrides = dict(overrides or {})
         for agent, (p, c) in self.overrides.items():
-            if getattr(p, "cfg", c).model != c.model:
-                raise ValueError(f"override for {agent}: provider model differs from its config")
+            if bad := _config_mismatch(p, c):
+                raise ValueError(
+                    f"override for {agent}: provider config differs from its config in "
+                    + ", ".join(bad)
+                )
         self.max_calls = max_calls  # request attempts, not logical calls
         # attempts held back from ordinary work (the team's finalization reserve): while set,
         # no call may take the attempt count above max_calls - reserve, retries included
@@ -684,18 +719,21 @@ class Runner:
         )
 
     def cost_usd(self) -> float | None:
-        """Estimate from configured prices; None (unknown) when prices are unset or any call
-        reported no token counts."""
-        if self.cfg.price_in_per_mtok is None or self.cfg.price_out_per_mtok is None:
-            return None
-        if any(c["model"] != self.cfg.model for c in self.usage.call_log):
-            return None  # another model's calls have their own (unconfigured here) prices
+        """Estimate from configured prices, each call at the prices of the config it was sent
+        with (an overridden agent's own config, never the team's); None (unknown) when any call
+        ran on a config without both prices, or any call reported no token counts."""
         if self.usage.calls_without_usage:
             return None
-        return (
-            self.usage.prompt_tokens * self.cfg.price_in_per_mtok
-            + self.usage.completion_tokens * self.cfg.price_out_per_mtok
-        ) / 1e6
+        log_ = self.usage.call_log
+        cfgs = [self.overrides.get(c["agent"], (None, self.cfg))[1] for c in log_]
+        if any(c.price_in_per_mtok is None or c.price_out_per_mtok is None
+               for c in cfgs or [self.cfg]):  # fmt: skip
+            return None
+        # tokens are None only for a call the cap stopped before sending: nothing was billed
+        total = sum((c.get("prompt_tokens") or 0) * cfg.price_in_per_mtok
+                    + (c.get("completion_tokens") or 0) * cfg.price_out_per_mtok
+                    for c, cfg in zip(log_, cfgs, strict=True))  # fmt: skip
+        return total / 1e6
 
     def reported_cost(self) -> dict[str, Any]:
         """Provider-reported charges over every call, failed ones included. `reported_cost_usd`

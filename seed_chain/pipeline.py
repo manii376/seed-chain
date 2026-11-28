@@ -35,8 +35,7 @@ from seed_chain.provider import (
     IdentityUnverified,
     ProviderError,
     Runner,
-    is_ollama,
-    model_matches,
+    same_model,
 )
 from seed_chain.search import NullSearch, SearchTool, format_results
 
@@ -1793,13 +1792,13 @@ class Pipeline:
         an earlier verifier answer was shown to the revision that produced this text (L8)."""
         # requested and reported model, usage and timing are on the call record in
         # usage.call_log with this logical_call_id
-        reported = call.get("response_model")
-        ollama = is_ollama(self.r.cfg)
+        verifier_cfg = self.r.overrides.get("blind_verifier", (None, self.r.cfg))[1]
         return {
             "call": call.get("logical_call_id"),
-            # by the model the reply named; None when it named none (then nothing confirms it)
-            "same_model_as_author": None if reported is None
-            else model_matches(self.r.cfg.model, reported, ollama=ollama),
+            # by the model the reply named, each side under its own endpoint's naming rules;
+            # None when the reply named none or the two names cannot be compared reliably
+            "same_model_as_author": same_model(self.r.cfg, verifier_cfg,
+                                               call.get("response_model")),
             "prior_answer_reached_reviser": rec.reviser_saw_verifier_answer,
         }  # fmt: skip
 

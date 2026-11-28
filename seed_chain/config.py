@@ -247,8 +247,11 @@ def load_settings() -> Settings:
         s.solve_wait_s = float(env["SEED_SOLVE_WAIT_S"])
     s.max_revisions = min(s.max_revisions, 2)
     if env.get("SEED_VERIFIER_MODEL"):  # other SEED_VERIFIER_* settings fall back to the team's
-        # but never its OpenRouter pins or reasoning setting, which are specific to its model
+        # but never its OpenRouter pins, reasoning setting or prices, which are specific to
+        # its model and endpoint (unset verifier prices make the job's estimate unknown)
         base = s.model.model_copy(update={"provider_order": [], "quantizations": [],
-                                          "reasoning": ModelConfig().reasoning})  # fmt: skip
+                                          "reasoning": ModelConfig().reasoning,
+                                          "price_in_per_mtok": None,
+                                          "price_out_per_mtok": None})  # fmt: skip
         s.verifier_model = model_from_env("SEED_VERIFIER_", fallback=base)
     return s

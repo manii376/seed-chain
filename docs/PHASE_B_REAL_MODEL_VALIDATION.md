@@ -17,9 +17,11 @@ Evidence is labelled throughout:
   - **Call records.** Each record gains `started_at` (UTC; finish = `started_at + latency_s`). An overridden call also records its `provider`.
   - **Verify events.** Each gains `verifier = {call, same_model_as_author, prior_answer_reached_reviser}`.
     - `call` is the `logical_call_id` of the verifier's call record, which holds the requested and reported model, usage and timing.
-    - `same_model_as_author` compares the model the reply *named* with the team model (Ollama `:latest` aliases match); it is `null` when the reply named no model.
+    - `same_model_as_author` compares the model the reply *named* with the team model, each name read under its own endpoint's naming rules (MP22.1). Ollama `name` and `name:latest` match only when both sides are Ollama. It is `null` (unknown) when the reply named no model, when one side is Ollama and the other hosted, or when two different hosted endpoints use different ids.
     - `prior_answer_reached_reviser` is `true` only once a revision of the claim was actually shown a blind verifier's answer.
-  - **Cost.** `estimated_cost_usd` is `null` when any call ran on a model other than the priced team model.
+  - **Cost.** `estimated_cost_usd` prices each call at the prices of the config it was sent with (MP22.1). It is `null` when any call ran on a config without both prices, or any call reported no token usage. The verifier never inherits `SEED_PRICE_*`; set `SEED_VERIFIER_PRICE_IN_PER_MTOK` and `SEED_VERIFIER_PRICE_OUT_PER_MTOK` to price it.
+  - **Provider/config consistency.** `Runner` refuses an override whose provider's own config (what its transport uses) differs from the recorded config in any field: provider, base URL, key, model, routing, timeout, prices and so on. The error names the fields, never their values. A provider without a config object, such as the mock, is accepted.
+  - **Injection.** When a caller injects the team provider, `JobService` builds no verifier from settings; a verifier must be injected too (`verifier=`, which needs `settings.verifier_model`). `JobService.aclose()` closes the HTTP clients the service itself built.
 - **Unchanged:** MCP tools, inputs and paging, the result keys and every Phase A protection.
   - The standard mock trace grew past the 40 KB default trace budget (39,857 → about 42 KB), so `trace` now pages it. The paging behaviour itself is unchanged.
   - One test that asserted the mock fixture fits in 40 KB now uses an explicit 60 KB limit.
@@ -194,7 +196,7 @@ Provider-level unit tests for these conditions already existed (`test_provider.p
 ## 7. Tests and commands
 
 ```
-pytest -p no:cacheprovider -q                                    # 919 passed, 8 skipped [MOCK]
+pytest -p no:cacheprovider -q                                    # 939 passed, 8 skipped [MOCK] (after MP22.1)
 ruff check .  &&  ruff format --check .                          # clean
 SEED_LIVE_OLLAMA=1 pytest -p no:cacheprovider -q -s tests/test_live_ollama.py   # [REAL] 1 passed, 566 s
 SEED_TEST_DOCKER=1 pytest -p no:cacheprovider -q tests/test_container.py        # 6 passed
@@ -224,11 +226,11 @@ A read-only reviewer agent (the project's `security-auditor`) reviewed the uncom
 | M3 Verifier inherited the team's OpenRouter pins and reasoning | Fixed: reset unless `SEED_VERIFIER_*` sets them (`test_review_m3_*`) |
 | M4 `live_smoke.py` crashed on a bounded (truncated) trace | Fixed: omitted sections are fetched page by page (`test_review_m4_*`). R2 ran with `SEED_MAX_TRACE_BYTES=0` |
 | L1 `same_model_as_author` compared requested names only | Fixed: compares the reported model with `model_matches`; `null` when unreported |
-| L2 Cost: same id on a differently priced endpoint; verifier prices unused; token totals mix both models | Documented (estimate stays conservative; provider-reported cost is per call) |
+| L2 Cost: same id on a differently priced endpoint; verifier prices unused; token totals mix both models | Fixed in MP22.1: per-call pricing by each call's own config (below) |
 | L3 The work deadline uses the team's timeout only | Documented |
-| L4 `JobService` builds a real verifier even with an injected mock team | Documented (test and config issue only) |
+| L4 `JobService` builds a real verifier even with an injected mock team | Fixed in MP22.1 (below) |
 | L5 `.env.example` said "a different base URL" | Fixed (the key is dropped whenever the variable is set) |
-| L6 Override provider and config could disagree | Fixed: `Runner` refuses a mismatched pair (`test_review_l6_*`) |
+| L6 Override provider and config could disagree | Fixed for model names; extended to every config field in MP22.1 (below) |
 | L7 Call-record `provider` is the adapter type (`openai`), not the endpoint | Documented |
 | L8 Docs understated small-model misfires; the comparer runs on the team model | Fixed in sections 5 and 9 |
 | L9 R2 `removed_sentences` lists sentences the verbatim finalizer re-added | Documented: they were removed from the writer path, then re-added as exact claim texts |
@@ -243,6 +245,32 @@ The reviewer confirmed:
 - **Citations:** both final answers cite approved claims only.
 - **Verbatim finalizer:** acceptable (exact claim text cannot carry unapproved content).
 
+### Corrective pass (MP22.1)
+
+An external review of the full PR #11 diff found three correctness problems in the provider and model metadata. They are fixed in a follow-up commit on the same branch. No stored R1–R5 evidence was edited. Under the new rule, R1 and R2 (team and verifier on the same Ollama server) still read `same_model_as_author: false`.
+
+| Finding | Fix | Tests |
+|---|---|---|
+| 1. `_verifier_identity` normalised the verifier's reported name with the **team's** Ollama rule | `provider.same_model(team_cfg, verifier_cfg, reported)` reads each side under its own config and returns `null` when the names cannot be compared reliably | `test_mp221_same_model_*` (both Ollama, hosted/Ollama, Ollama/hosted, unreported, hosted endpoints), `test_mp221_pipeline_reads_the_verifier_*` |
+| 2. Override validation compared model names only | Every `ModelConfig` field of the provider's own config must equal the recorded config. Field names only in the error | `test_mp221_matching_*`, `*_different_model_*`, `*_different_base_url_*`, `*_incompatible_config_*` |
+| 3. Cost used team prices for verifier calls with the same model id | Per-call prices from each call's config; `null` when any is unpriced or usage is missing; the verifier never inherits team prices | `test_mp221_cost_*`, `test_mp221_verifier_never_inherits_team_prices` |
+| Lifecycle: the verifier's HTTP client | `JobService.aclose()` closes the clients it built; injected providers are left to the caller | `test_mp221_job_service_closes_*` |
+| Injection: an injected mock team still got a real verifier from settings | No verifier is built beside an injected team provider | `test_mp221_injected_mock_never_builds_a_real_verifier` |
+
+Independent review of the corrective pass (read-only `security-auditor`): **no critical or high findings**.
+
+| Finding | Resolution |
+|---|---|
+| M1 `same_model` said `false` for different names on two different Ollama servers (names are local aliases) | Fixed: `null` unless both are on the same server (`test_mp221_same_model_both_ollama`) |
+| M1b Ollama is detected by `:11434` in the base URL; behind a proxy or on another port it is treated as hosted | Documented. On the same endpoint the adapter's identity check already refuses a reply naming `name:latest` for `name` there, so no verdict uses it |
+| M2 A 200 reply with a malformed body was not marked as unknown usage (pre-existing): a later good attempt looked fully counted | Fixed: usage and cost become unknown (`test_mp221_malformed_then_good_reply_*`) |
+| L3 `cost_usd()` alone does not see attempts cancelled in flight | Documented: `usage_report` (the only producer of `estimated_cost_usd`) already marks them unknown |
+| L4 Providers without a `ModelConfig` (mocks, wrappers) skip the config check; the team pair is not checked | Documented |
+| L5 Injected team, `verifier_model` set, no verifier injected: the verifier runs on the team model | Chosen behaviour (no real endpoint called unasked); the call log names the model actually used |
+| L6 A trailing `/` makes one endpoint look like two | Accepted: the result is `null`, never a wrong `true`/`false` |
+| L7 `model_matches` is asymmetric (author pinned to a snapshot, reply names the base id: `false`) | Pre-existing, accepted |
+| L8 `main()` does not call `aclose()` | Documented in section 9 |
+
 ## 9. Known limitations
 
 - **Real-model evidence is five runs (four team runs, one baseline), on three prompts, with 3B–4B local models.** It shows the pipeline and every protection work on real output. It says nothing about quality at scale, or with larger or hosted models.
@@ -256,3 +284,7 @@ The reviewer confirmed:
 - **Independence** of the verifier is not proven (L8); the flags in the trace only make it visible. The comparer that turns the blind answer into a verdict runs on the team's model.
 - **Small judges misfire** (question writer, comparer, consistency and leak checkers on a 3B model). The protections stop unapproved text, but they cannot make a weak approval correct.
 - **Search fairness** (from Phase A) remains open, and must be resolved before Phase C.
+- **`same_model_as_author` is often `null` across endpoints (MP22.1).** It is `null` for a hosted team with an Ollama verifier (or the reverse), or two hosted endpoints with different ids, even when the weights may be the same. It is `true` or `false` only when both names follow one naming scheme, and it still rests on the name the server reported.
+- **The cost estimate is per config, not per endpoint price list.** Two configs with equal prices are priced the same, whatever the endpoint actually charges. The estimate is only as right as the `*_PRICE_*` values given; provider-reported cost (`reported_cost_usd`) remains the per-call record of charges.
+- **HTTP clients at shutdown.** The MCP server keeps one client per model for its lifetime. `main()` does not call `JobService.aclose()`, so the clients are released at process exit. There is no per-job leak: clients are built once per process, not per job.
+- **Config checks need a config.** A provider object without a `ModelConfig` (the mock, or a wrapper around the real adapter) is not compared, and the team's own provider is not checked against the runner's config. Ollama is recognised only by port `11434` in the base URL.
