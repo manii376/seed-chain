@@ -258,6 +258,13 @@ class MockProvider:
         if req.before_send:  # one outbound request per call: counted against the job cap
             req.before_send()
         self.requests.append(req)
-        out = self.handlers[req.name](req.variables)
+        try:
+            out = self.handlers[req.name](req.variables)
+        except Exception as e:
+            if req.after_attempt:
+                req.after_attempt("transport_failed", {"error": type(e).__name__})
+            raise
+        if req.after_attempt:
+            req.after_attempt("response_received", {"http_status": 200})
         text = out if isinstance(out, str) else json.dumps(out)
         return Completion(text, len(req.system + req.user) // 4, len(text) // 4)

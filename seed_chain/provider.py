@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
@@ -73,6 +74,9 @@ class LLMRequest:
     seed: int | None = None  # per-call seed (arm C candidates); None: the configured seed
     # called immediately before every outbound HTTP attempt; raises BudgetExceeded at the cap
     before_send: Callable[[], None] | None = None
+    # called once per attempt that before_send let through, with its transport outcome:
+    # ("response_received", {"http_status": ...}) or ("transport_failed", {"error": ...})
+    after_attempt: Callable[[str, dict[str, Any]], None] | None = None
 
 
 @dataclass
@@ -213,14 +217,20 @@ class OpenAICompatibleProvider:
             try:
                 r = await self._client.post(url, json=body, headers=headers)
             except httpx.HTTPError as e:
+                if req.after_attempt:
+                    req.after_attempt("transport_failed", {"error": type(e).__name__})
                 last = type(e).__name__
                 # a failed request may still have been billed: its usage is unknown, never 0
                 billed["cost_ok"] = billed["usage_ok"] = False
             except Exception as e:  # e.g. InvalidURL, UnicodeError: the message may hold key/URL
+                if req.after_attempt:
+                    req.after_attempt("transport_failed", {"error": type(e).__name__})
                 raise ProviderError(
                     f"{req.name}: provider call failed ({type(e).__name__})", attempts=attempt + 1
                 ) from None
             else:
+                if req.after_attempt:  # a response arrived: the provider received the request
+                    req.after_attempt("response_received", {"http_status": r.status_code})
                 if r.status_code == 200:
                     try:
                         return self._parse(r.json(), attempt + 1, billed, routing)
@@ -443,6 +453,7 @@ class Runner:
         concurrency: int = 4,
         on_call: CallHook | None = None,
         guard: Any = None,
+        ledger: Any = None,
     ) -> None:
         self._sem = asyncio.Semaphore(max(1, concurrency))
         self.provider = provider
@@ -453,6 +464,9 @@ class Runner:
         self.on_call = on_call
         self.guard = guard
         self.halted: str | None = None  # set once an identity check has stopped the job
+        # evaluation only: a durable per-attempt ledger scope (seed_chain.attempt_ledger)
+        self.ledger = ledger
+        self.runner_id = uuid.uuid4().hex[:12]
 
     def attempts_left(self) -> int:
         return max(0, self.max_calls - self.usage.provider_request_attempts)
@@ -468,6 +482,9 @@ class Runner:
         if outcome != "ok":
             self.usage.failed_calls += 1
         self.usage.call_log.append(rec)
+        if self.ledger is not None:  # links each attempt to the call record holding its usage
+            for aid in rec.get("attempt_ids") or []:
+                self.ledger.settle(aid, outcome)
         if self.on_call:
             self.on_call(rec)
 
@@ -485,15 +502,41 @@ class Runner:
         if self.usage.provider_request_attempts >= self.max_calls:
             raise BudgetExceeded(f"request-attempt budget of {self.max_calls} exhausted")
         sent = 0
+        lcid = f"{self.runner_id}:{self.usage.calls + 1}"
+        aids: list[str] = []  # this logical call's attempt ids, in order
+        pending: dict[str, str] = {}  # the attempt awaiting its transport outcome
 
-        def before_send() -> None:  # check and count are atomic: there is no await between them
+        def before_send() -> None:  # check, reserve, count, persist: no await between them
             nonlocal sent
             if self.usage.provider_request_attempts >= self.max_calls:
                 raise BudgetExceeded(
                     f"request-attempt budget of {self.max_calls} exhausted during {name}"
                 )
+            aid = None
+            if self.ledger is not None:  # durable before the counter moves and before dispatch
+                aid = self.ledger.reserve(agent=name, logical_call_id=lcid, retry_index=sent,
+                                          model=self.cfg.model)  # fmt: skip
             self.usage.provider_request_attempts += 1
             sent += 1
+            if aid is not None:
+                aids.append(aid)
+                self.ledger.dispatch(aid)  # fsynced: an interruption from here leaves a record
+                pending["aid"] = aid
+
+        def after_attempt(outcome: str, info: dict[str, Any]) -> None:
+            if self.ledger is not None and "aid" in pending:
+                self.ledger.finish(pending.pop("aid"), outcome, **info)
+
+        def late_attempt(outcome: str) -> None:
+            """A provider that does not call the hooks (test doubles): one attempt, recorded
+            after the fact and flagged as such."""
+            self.usage.provider_request_attempts += 1
+            if self.ledger is not None:
+                aid = self.ledger.reserve(agent=name, logical_call_id=lcid, retry_index=0,
+                                          model=self.cfg.model)  # fmt: skip
+                self.ledger.dispatch(aid)
+                self.ledger.finish(aid, outcome, recorded_after_the_fact=True)
+                aids.append(aid)
 
         p = load_prompt(name)
         req = LLMRequest(
@@ -506,12 +549,14 @@ class Runner:
             variables=variables,
             seed=seed,
             before_send=before_send,
+            after_attempt=after_attempt,
         )
         self.usage.calls += 1
         self.usage.by_agent[name] = self.usage.by_agent.get(name, 0) + 1
         rec: dict[str, Any] = {"seq": self.usage.calls, "agent": name, "attempt": attempt,
                                "model": self.cfg.model, "json_mode": json_mode,
-                               "seed": seed if seed is not None else self.cfg.seed}  # fmt: skip
+                               "seed": seed if seed is not None else self.cfg.seed,
+                               "logical_call_id": lcid, "attempt_ids": aids}  # fmt: skip
         async with self._sem:
             t0 = time.perf_counter()  # provider time only, not the wait for a concurrency slot
             try:
@@ -519,7 +564,7 @@ class Runner:
             except (ProviderError, BudgetExceeded) as e:
                 capped = isinstance(e, BudgetExceeded)
                 if not sent and not capped:
-                    self.usage.provider_request_attempts += 1  # a provider without the hook
+                    late_attempt("transport_failed")  # a provider without the hook
                 rec["latency_s"] = round(time.perf_counter() - t0, 3)
                 rec["failure"] = e.kind
                 if e.completion is not None:  # a rejected reply: record what it reported and cost
@@ -535,7 +580,7 @@ class Runner:
                 self._settle(rec, "budget_exhausted" if capped else "provider_error", str(e))
                 raise
             if not sent:
-                self.usage.provider_request_attempts += 1  # a provider without the hook
+                late_attempt("response_received")  # a provider without the hook
             rec["latency_s"] = round(time.perf_counter() - t0, 3)
         self._record(rec, c)
         rec["request_attempts"] = sent or 1

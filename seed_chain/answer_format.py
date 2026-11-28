@@ -21,8 +21,9 @@ from typing import Any
 FORMAT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "shared" / "answer_format.md"
 INSTRUCTION = FORMAT_PATH.read_text(encoding="utf-8").strip()
 VERSION = "answer-format-v2-" + hashlib.sha256(INSTRUCTION.encode("utf-8")).hexdigest()[:12]
-JOIN_VERSION = "join-blocks-v2"
-LAYOUT_VERSION = "layout-v2"  # bullet-only marker stripping; nesting kept
+JOIN_VERSION = "join-blocks-v3"  # code fences, horizontal rules, lettered lists
+LAYOUT_VERSION = "layout-v3"  # bullet-only marker stripping; nesting kept; code-aware
+JUDGE_INPUT_VERSION = "claim-judge-input-v1"  # prose only: fenced code is not a factual claim
 ANSWER_HEAD = "Answer:"
 CAVEATS_HEAD = "Assumptions and caveats:"
 NONE_STATED = "None stated."
@@ -33,7 +34,10 @@ _HEADS = r"answer|assumptions(?:\s*(?:and|&)\s*caveats)?|caveats"
 _HEAD = re.compile(rf"^\s*(?:\*\*|#+\s*)?({_HEADS})\s*(?:\*\*)?\s*:\s*(?:\*\*)?\s*", re.IGNORECASE)
 _HEAD_ALONE = re.compile(rf"^\s*(?:\*\*|#+\s*)?({_HEADS})\s*(?:\*\*)?\s*$", re.IGNORECASE)
 _HEADING = re.compile(r"^#{1,6}\s")
-_BLOCK = re.compile(r"^(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|\||>)")  # heading, list item, table, quote
+# heading, list item, numbered or lettered item, table row, quote
+_BLOCK = re.compile(r"^(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|[a-z][.)]\s|\||>)")
+_FENCE = re.compile(r"^\s*(?:```|~~~)")
+_RULE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")  # a horizontal rule
 _TABLE_RULE = re.compile(r"^\|?\s*:?-{3,}")
 _NUMBERED = re.compile(r"^\d+[.)]\s+")
 # a single list marker followed by whitespace; never the "**" of bold text
@@ -42,36 +46,68 @@ _BULLET = re.compile(r"^[-*+]\s+")
 _BOLD_LINE = re.compile(r"^(\*\*|__)(?=\S).*?\S\1:?$")
 
 
-def join_blocks(parts: list[str]) -> str:
+def _fence_lines(text: str) -> int:
+    return sum(1 for line in text.splitlines() if _FENCE.match(line))
+
+
+def join_blocks(parts: list[str], tags: list[str] | None = None) -> str:
     """Join writer entries deterministically without losing structure. An entry that starts
-    with a Markdown block marker (heading, list item, table row, quote) or spans several lines
-    is a block: consecutive blocks are joined by a newline, headings and bold-only label lines
-    (`**Steps**`) get a blank line on both sides, prose next to a block starts a new paragraph,
-    and consecutive prose sentences share a paragraph. An entry that starts with a newline
-    starts a new paragraph. Leading indentation of a block (a nested list item) is kept. No text
-    changes."""
-    out, prev = "", None
-    for raw in parts:
-        t = raw.strip()
-        if not t:
+    with a Markdown block marker (heading, list item, lettered item, table row, quote) or spans
+    several lines is a block: consecutive blocks are joined by a newline; headings, bold-only
+    label lines (`**Steps**`) and horizontal rules (`---`) get a blank line on both sides; prose
+    next to a block starts a new paragraph; consecutive prose sentences share a paragraph. An
+    entry that starts with a newline starts a new paragraph. Leading indentation of a block (a
+    nested list item) is kept.
+
+    Fenced code (``` or ~~~) is kept verbatim, line by line, also when a block arrives split
+    across entries: entries inside an open fence are joined by single newlines and never
+    stripped or merged into prose. An unclosed fence is left as written (nothing is invented).
+
+    `tags` (one per entry, e.g. claim ids) are appended after each entry, except inside code:
+    tags of code entries are placed on their own line after the closing fence, so code is never
+    altered. No text changes."""
+    out, prev, in_code, held = "", None, False, []
+    for i, raw in enumerate(parts):
+        tag = (tags or [""] * len(parts))[i]
+        stripped = raw.strip()
+        if not stripped:
             continue
-        if _HEADING.match(t) or _BOLD_LINE.match(t):
-            kind = "heading"
-        elif _BLOCK.match(t) or "\n" in t:
-            kind = "block"
-            t = raw.strip("\r\n").rstrip()  # keep a nested item's indentation
+        starts_in_code, fences = in_code, _fence_lines(raw)
+        if starts_in_code or fences:
+            kind, t = "code", raw.strip("\r\n").rstrip()  # verbatim, indentation kept
+        elif _HEADING.match(stripped) or _BOLD_LINE.match(stripped) or _RULE.match(stripped):
+            kind, t = "heading", stripped
+        elif _BLOCK.match(stripped) or "\n" in stripped:
+            kind, t = "block", raw.strip("\r\n").rstrip()  # keep a nested item's indentation
         else:
-            kind = "prose"
+            kind, t = "prose", stripped
         if prev is None:
             sep = ""
-        elif "heading" in (kind, prev) or raw.lstrip(" \t").startswith("\n"):
+        elif starts_in_code:
+            sep = "\n"  # the same code block continues
+        elif (
+            "code" in (kind, prev)
+            or "heading" in (kind, prev)
+            or raw.lstrip(" \t").startswith("\n")
+        ):
             sep = "\n\n"
         elif kind == prev:
             sep = "\n" if kind == "block" else " "
         else:
             sep = "\n\n"  # between prose and a list or table
         out += sep + t
+        in_code = starts_in_code ^ (fences % 2 == 1)
+        if kind == "code":
+            if tag:
+                held.append(tag)
+            if not in_code and held:  # the block is closed: its tags go after it
+                out += "\n" + " ".join(dict.fromkeys(held))
+                held = []
+        elif tag:
+            out += " " + tag
         prev = kind
+    if held:
+        out += "\n" + " ".join(dict.fromkeys(held))
     return out
 
 
@@ -109,7 +145,12 @@ def normalise(text: str) -> tuple[str, bool]:
     caveats: list[str] = []
     target = answer
     seen_answer = seen_caveats = False
+    in_code = False
     for line in lines:
+        if _FENCE.match(line) or in_code:  # code lines are never read as layout headings
+            in_code ^= bool(_FENCE.match(line))
+            target.append(line)
+            continue
         m = _HEAD.match(line) or _HEAD_ALONE.match(line)
         if m:
             rest = line[m.end() :].strip()
@@ -131,12 +172,23 @@ def sentences(judge_text: str) -> list[str]:
     """Sentences of a shared-layout answer for the unsupported-claim judge. Layout headings,
     Markdown headings and table rule rows carry no claim and are left out; list markers and
     numbering are dropped, so "1. Do X." is one sentence, not "1." and "Do X.". Bold and other
-    inline formatting are kept exactly."""
+    inline formatting are kept exactly. Fenced code blocks are not prose and are left out (see
+    `code_blocks`): code is shown to users unchanged but is never judged as a factual claim, and
+    never treated as verified either. Inline `code` inside a sentence stays."""
     out = []
+    in_code = False
     for line in judge_text.splitlines():
+        if _FENCE.match(line) or in_code:
+            in_code ^= bool(_FENCE.match(line))
+            continue
         line = _NUMBERED.sub("", _BULLET.sub("", line.strip()))
         if (not line or line in (ANSWER_HEAD, CAVEATS_HEAD, NONE_STATED)
-                or _HEADING.match(line) or _TABLE_RULE.match(line)):  # fmt: skip
+                or _HEADING.match(line) or _TABLE_RULE.match(line) or _RULE.match(line)):  # fmt: skip
             continue
         out += [p.strip() for p in re.split(r"(?<=[.!?])\s+", line) if p.strip()]
     return out
+
+
+def code_blocks(judge_text: str) -> int:
+    """Number of fenced code blocks left out of the claim judge's input (an unclosed one counts)."""
+    return (_fence_lines(judge_text) + 1) // 2

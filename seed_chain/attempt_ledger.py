@@ -1,0 +1,216 @@
+"""Durable per-attempt ledger for evaluation runs (MP16 H-1).
+
+Every outbound model HTTP attempt gets a unique attempt id and is written to an append-only
+JSON Lines file *before* it is dispatched, so an interruption while a request is in flight
+leaves a record. One file per run (next to the checkpoint); one writer (the harness process,
+single-threaded asyncio, synchronous writes), each event flushed and fsynced.
+
+Lifecycle of one attempt (events; the latest by precedence wins, a terminal state is never
+replaced by an uncertain one):
+
+  reserved          the request-attempt cap slot is taken; nothing sent yet
+  dispatch_started  the request is about to be handed to the transport (it may have left)
+  response_received an HTTP response arrived (any status: the provider received it)
+  transport_failed  the transport raised without a response (delivery unknown, never assumed
+                    free; billing of such requests is not established)
+
+Derived states when a ledger is read back after the run stopped:
+  interrupted_unknown      dispatch_started with no outcome: possibly sent, receipt unknown
+  reserved_not_dispatched  reserved only: the transport was never called
+
+`settled` events link attempts to the call record that reports their usage. An attempt whose
+call never settled has unknown usage. Whether the provider received an uncertain attempt
+cannot be known locally: it is counted as possibly sent, never as a confirmed receipt. No
+idempotency key is sent: OpenRouter documents none for chat completions.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from collections import Counter
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+VERSION = "attempt-ledger-v1"
+RESERVED, DISPATCHED = "reserved", "dispatch_started"
+RECEIVED, TRANSPORT_FAILED = "response_received", "transport_failed"
+INTERRUPTED, NOT_DISPATCHED, IN_FLIGHT = (
+    "interrupted_unknown",
+    "reserved_not_dispatched",
+    "in_flight",
+)
+_RANK = {
+    RESERVED: 0,
+    NOT_DISPATCHED: 0,
+    DISPATCHED: 1,
+    IN_FLIGHT: 1,
+    INTERRUPTED: 1,
+    RECEIVED: 2,
+    TRANSPORT_FAILED: 2,
+}  # higher wins; terminal states are final
+JUDGE_AGENTS = {"unsupported_claim_judge", "pairwise_judge"}
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def kind_of(agent: str | None) -> str:
+    return "judge" if agent in JUDGE_AGENTS else "generation"
+
+
+class AttemptLedger:
+    def __init__(self, path: Path, run_uid: str) -> None:
+        self.path, self.run_uid = Path(path), run_uid
+        self.records: dict[str, dict[str, Any]] = {}
+        self.problems: list[str] = []
+        self._f = open(self.path, "a", encoding="utf-8")  # noqa: SIM115 - kept open for the run
+
+    # ------------------------------------------------------------ writing
+    def _write(self, event: dict[str, Any], durable: bool) -> None:
+        self._f.write(json.dumps(event, ensure_ascii=False) + "\n")
+        self._f.flush()
+        if durable:  # fsync: this and every earlier line survive a crash from here on
+            os.fsync(self._f.fileno())
+
+    def _apply(self, ev: dict[str, Any]) -> None:
+        aid = ev["attempt_id"]
+        r = self.records.setdefault(aid, {"attempt_id": aid})
+        e = ev["event"]
+        if e == "settled":
+            r["settled"], r["logical_call_outcome"] = True, ev.get("outcome")
+            return
+        if e == "imported":  # a record carried from an earlier run's ledger
+            rec = ev["record"]
+            if _RANK.get(rec.get("state"), -1) >= _RANK.get(r.get("state"), -1):
+                r.update({k: v for k, v in rec.items() if k != "settled"})
+            r["settled"] = bool(r.get("settled") or rec.get("settled"))
+            r.setdefault("imported_from", ev.get("source"))
+            return
+        if _RANK[e] >= _RANK.get(r.get("state"), -1):  # never downgrade a terminal state
+            r["state"] = e
+        for k, v in ev.items():
+            if k not in ("event", "ts", "attempt_id") and v is not None:
+                r[k] = v
+        r[f"{e}_at"] = ev["ts"]
+
+    def emit(self, event: str, attempt_id: str, durable: bool | None = None, **data: Any) -> None:
+        """Only `dispatch_started` must be durable before the request leaves (it also makes the
+        `reserved` line before it durable). A lost outcome or settle line after a crash leaves
+        the attempt uncertain, never missing."""
+        ev = {"event": event, "attempt_id": attempt_id, "ts": _now(), **data}
+        self._write(ev, durable=event == DISPATCHED if durable is None else durable)
+        self._apply(ev)
+
+    def reserve(self, *, item: Any, arm: Any, agent: str, logical_call_id: str, retry_index: int,
+                model: str) -> str:  # fmt: skip
+        aid = uuid.uuid4().hex
+        self.emit(RESERVED, aid, run_uid=self.run_uid, item=item, arm=arm, agent=agent,
+                  kind=kind_of(agent), logical_call_id=logical_call_id, retry_index=retry_index,
+                  model=model)  # fmt: skip
+        return aid
+
+    def import_records(self, records: dict[str, dict[str, Any]], source: str) -> int:
+        """Carry an earlier run's attempts forward (resume). Keyed by attempt id: importing the
+        same attempt again never duplicates it."""
+        n = 0
+        for aid, rec in records.items():
+            self.emit("imported", aid, durable=False, source=source, record=rec)
+            n += 1
+        if n:
+            os.fsync(self._f.fileno())  # the whole import is durable before the run starts
+        return n
+
+    def close(self) -> None:
+        if not self._f.closed:
+            self._f.close()
+
+    # ------------------------------------------------------------ reading
+    @staticmethod
+    def load(path: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
+        """Fold a ledger file into one record per attempt id. A truncated last line (a crash
+        mid-write) is skipped and reported; unresolved attempts become uncertain."""
+        tmp = AttemptLedger.__new__(AttemptLedger)
+        tmp.records, tmp.problems = {}, []
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except OSError as e:
+            return {}, [f"ledger unreadable: {type(e).__name__}"]
+        for n, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
+            try:
+                tmp._apply(json.loads(line))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                tmp.problems.append(f"line {n} unreadable (truncated write?)")
+        for r in tmp.records.values():
+            r["state"] = resolve(r.get("state"), live=False)
+        return tmp.records, tmp.problems
+
+    def summary(self, *, live: bool = True) -> dict[str, Any]:
+        return summarise(self.records, live=live, problems=self.problems)
+
+
+def resolve(state: str | None, *, live: bool) -> str:
+    """A stored state as reported: unresolved dispatches are in flight while the run is live,
+    and uncertain once it has stopped."""
+    if state == DISPATCHED:
+        return IN_FLIGHT if live else INTERRUPTED
+    if state == RESERVED:
+        return RESERVED if live else NOT_DISPATCHED
+    return state or NOT_DISPATCHED
+
+
+def summarise(records: dict[str, dict[str, Any]], *, live: bool, problems: list[str] | None = None,
+              ) -> dict[str, Any]:  # fmt: skip
+    out: dict[str, Any] = {"version": VERSION}
+    for kind in ("generation", "judge"):
+        rs = [r for r in records.values() if r.get("kind", kind_of(r.get("agent"))) == kind]
+        states = Counter(resolve(r.get("state"), live=live) for r in rs)
+        dispatched = [r for r in rs if resolve(r.get("state"), live=live) != NOT_DISPATCHED
+                      and resolve(r.get("state"), live=live) != RESERVED]  # fmt: skip
+        unsettled = [r for r in dispatched if not r.get("settled")]
+        out[kind] = {
+            "attempts_recorded": len(rs),
+            "attempts_possibly_sent": len(
+                dispatched
+            ),  # every dispatched attempt, uncertain ones too
+            "confirmed_response_received": states[RECEIVED],
+            "confirmed_transport_failed": states[TRANSPORT_FAILED],
+            "uncertain_in_flight": states[INTERRUPTED] + states[IN_FLIGHT],
+            "reserved_not_dispatched": states[NOT_DISPATCHED] + states[RESERVED],
+            "unsettled_attempts": len(unsettled),  # usage unknown: never counted as free
+            "usage_complete": not unsettled,
+            "by_state": dict(states),
+        }
+    out["problems"] = list(problems or [])
+    out["note"] = (
+        "attempts_possibly_sent counts every dispatched attempt exactly once by attempt "
+        "id, including uncertain ones; an uncertain attempt is not a confirmed provider "
+        "receipt and its usage and cost are unknown"
+    )
+    return out
+
+
+class LedgerScope:
+    """What a Runner sees: the ledger bound to one item and one arm (or judgment)."""
+
+    def __init__(self, ledger: AttemptLedger, item: Any, arm: Any) -> None:
+        self.ledger, self.item, self.arm = ledger, item, arm
+
+    def reserve(self, *, agent: str, logical_call_id: str, retry_index: int, model: str) -> str:
+        return self.ledger.reserve(item=self.item, arm=self.arm, agent=agent,
+                                   logical_call_id=logical_call_id, retry_index=retry_index,
+                                   model=model)  # fmt: skip
+
+    def dispatch(self, aid: str) -> None:
+        self.ledger.emit(DISPATCHED, aid)
+
+    def finish(self, aid: str, outcome: str, **info: Any) -> None:
+        self.ledger.emit(outcome, aid, **info)
+
+    def settle(self, aid: str, outcome: str) -> None:
+        self.ledger.emit("settled", aid, outcome=outcome)
