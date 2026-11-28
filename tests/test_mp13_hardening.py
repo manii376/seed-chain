@@ -292,7 +292,8 @@ def test_different_failures_never_produce_ambiguous_denominators(env, monkeypatc
         rep["unknown_usage"]["token_budget_matched_baseline"]["not_run_because_team_usage_unknown"]
         == 1
     )
-    assert [o["team"] for o in outcomes] == ["completed", "completed", "fallback"]
+    # Phase A: item 3's budget stop leaves no verified answer: a failed arm, not a fallback
+    assert [o["team"] for o in outcomes] == ["completed", "completed", "failed"]
     allp = rep["pairwise_all_items"]
     assert allp["scope"] == "all_items" and allp["preregistered_items"] == 3
     for p in allp["pairs"].values():  # one denominator for every pair: all items

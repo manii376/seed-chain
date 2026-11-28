@@ -392,7 +392,7 @@ def test_rows_and_fallbacks_report_logical_calls_and_attempts(env, monkeypatch):
         assert a["logical_calls"] == a["model_calls"]
         assert a["provider_request_attempts"] >= a["logical_calls"]
     assert rep["rows"][0]["arms"]["team"]["provider_request_attempts"] >= 1
-    fb = rep["rows"][0]["arms"]["team"]["fallback"]
+    fb = rep["rows"][0]["arms"]["team"]["stopped"]  # Phase A: a stop, never a fallback
     assert "request-attempt budget" in fb["reason"] and fb["provider_request_attempts"] >= 1
     md = rep["metadata"]["workload"]
     assert (

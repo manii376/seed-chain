@@ -29,10 +29,11 @@ class SpecialistOutput(Wrapper):
 
 
 class RevisionOutput(Wrapper):
-    """revision_worker returns {"claims": [CLAIM]} with exactly one claim. The item is repaired,
-    given the original id/task by Python, and validated against CLAIM in the pipeline."""
+    """revision_worker returns {"claims": [CLAIM]} with exactly one claim, or {"claims": []} to
+    withdraw a claim its author cannot establish. The item is repaired, given the original id/task
+    by Python, and validated against CLAIM in the pipeline."""
 
-    claims: list[dict[str, Any]] = Field(min_length=1, max_length=1)
+    claims: list[dict[str, Any]] = Field(max_length=1)
 
 
 class PairwiseVerdict(BaseModel):
@@ -58,9 +59,15 @@ class ClaimRecord(BaseModel):
     versions: list[Claim] = Field(default_factory=list)
     events: list[dict[str, Any]] = Field(default_factory=list)
     revisions: int = 0
+    # conservative deduplication: identical claims from other agents that share this record's
+    # verification, each with its own origin, task and evidence as submitted
+    merged_from: list[dict[str, Any]] = Field(default_factory=list)
 
     def log(self, stage: str, **data: Any) -> None:
         self.events.append({"stage": stage, **data})
+
+    def events_of(self, stage: str) -> list[dict[str, Any]]:
+        return [e for e in self.events if e.get("stage") == stage]
 
 
 class Usage(BaseModel):
@@ -121,6 +128,10 @@ class TeamState(BaseModel):
     leak_check: dict[str, Any] | None = None
     plan: dict[str, Any] | None = None  # the validated plan the team executed
     removed_sentences: list[dict[str, Any]] = Field(default_factory=list)
+    # every routed ask/GAP: who asked, the addressed recipient, who actually produced the answer
+    gap_routing: list[dict[str, Any]] = Field(default_factory=list)
+    # why the team stopped before finishing (budget, provider failure, deadline); None if it did not
+    stopped: dict[str, Any] | None = None
     # provenance: search results as returned (S1, S2...) and the claims citing them
     sources: list[dict[str, Any]] = Field(default_factory=list)
     claim_sources: dict[str, list[str]] = Field(default_factory=dict)

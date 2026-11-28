@@ -151,7 +151,9 @@ limit give `{"error": "..."}` in plain language and create no job.
   "stages": {"plan": {"status": "completed", "tasks": 3}, "...": {}},
   "planner_output": {}, "extractor_output": {}, "specialist_runs": [], "consistency_runs": [],
   "writer_output": {}, "leak_check": {},
-  "fallback": null,                       // or {"used": "baseline", "reason": "..."}
+  "outcome": {"team": "completed"},       // or "partial" (stopped early; approved claims only)
+  "stopped": null,                        // or {"kind": "budget"|"deadline"|..., "reason": "...", "stage": "..."}
+  "fallback": null,                       // always null: the draft is never returned as the answer
   "warnings": [], "usage": {"calls": 38, "prompt_tokens": 0, "completion_tokens": 0,
                             "by_agent": {}, "model": "...", "estimated_cost_usd": null},
   "latency_s": 12.3
@@ -182,7 +184,7 @@ default) there are no URLs, nothing is added, and `source_retrieval.note` says s
 
 Events: lifecycle (`job_queued`, `job_started`, `job_completed`, `job_failed`, `job_interrupted`)
 and pipeline progress (`plan, baseline, extract, specialists, communication, consistency, decide,
-write`, `fallback` if the team had to stop), each with a timestamp. Unknown ids return
+write`, `stopped` if the team had to stop early), each with a timestamp. Unknown ids return
 `{"error": "unknown job_id: no job with this id exists on this server"}`. The job id is a 128-bit
 capability: keep it private.
 
@@ -224,8 +226,9 @@ seed-chain-eval --ablations all                               # one extra team a
 
 Every pair (A–B, A–C, B–C) is judged twice under the neutral labels `Answer 1` and `Answer 2`,
 once in each order. The result for a pair is one of: a stable win, a stable tie,
-position-sensitive, unjudged or not run. A team fallback to the baseline is never judged or
-scored as a team answer. Every preregistered item keeps an outcome for every arm (clean or
+position-sensitive, unjudged or not run. A team run that stops with no verified answer is never
+judged or scored; one that stops with a partial (verified-only) answer is judged as a degraded
+completion. Every preregistered item keeps an outcome for every arm (clean or
 degraded completion, fallback, failed, interrupted, not run, unverified), every rate carries its
 numerator and denominator, and pairwise results are reported over all items and, separately,
 over the items where all three arms produced a judgeable answer. All answers share one answer
@@ -372,7 +375,8 @@ formatting and accounting changes, not measured quality improvements.
 
 - No benchmark results yet (one smoke-test item only). Whether the team beats the baseline is **unmeasured**.
 - The prompts have only been run against the mock provider. Small-model JSON reliability is
-  untested. Invalid JSON is retried (bounded), then the item is dropped or the run falls back.
+  untested. Invalid JSON is retried (bounded), then the item is dropped or the team stops early and
+  writes only what it has approved.
 - Numeric checking only covers claims with `evidence.type = calculation` and an expression. A match
   means some number in the claim equals the recomputed value, within the claim's rounding.
 - The question-leak check is lexical (normalised text and numbers). A paraphrase can slip past it.

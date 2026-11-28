@@ -15,6 +15,7 @@ from seed_chain.evaluation import harness
 from seed_chain.mock import MockProvider
 from seed_chain.pipeline import STAGES, Pipeline
 from seed_chain.provider import (
+    BudgetExceeded,
     Completion,
     IncompleteOutput,
     LLMRequest,
@@ -112,24 +113,40 @@ def test_stage_status_distinguishes_skipped_failed_and_not_executed(solve):
     assert st["leak_check"] == {"status": "skipped", "reason": "ablated: no_leak_check"}
     assert st["verification"]["status"] == "completed"
 
-    res, _ = solve(max_calls=5)  # budget runs out in the second specialist layer
+    # Phase A: 5 attempts leave none for work once the finalization reserve is held back
+    res, _ = solve(max_calls=5)
     st = res["stages"]
-    assert res["fallback"] is not None
-    assert st["plan"]["status"] == st["draft"]["status"] == st["extract"]["status"] == "completed"
-    assert st["specialists"]["status"] == "failed" and "budget" in st["specialists"]["error"]
-    for name in STAGES[STAGES.index("communication") :]:
+    assert res["fallback"] is None and res["stopped"]["stage"] == "extract"
+    assert st["plan"]["status"] == st["draft"]["status"] == "completed"
+    assert st["extract"]["status"] == "failed" and "budget" in st["extract"]["error"]
+    for name in STAGES[STAGES.index("specialists") : STAGES.index("write")]:
         assert st[name] == {"status": "not_executed"}, name
+    for name in ("write", "number_check", "leak_check"):  # finalization ran: nothing to write
+        assert st[name]["status"] == "skipped", name
 
 
 def test_stages_that_finished_keep_their_status_when_a_later_round_stops(solve):
     _, p = solve()
-    cutoff = [r.name for r in p.requests].index("revision_worker") + 1
-    res, _ = solve(max_calls=cutoff)  # budget ends right after round 0's revision
+    # the budget runs out in round 1's verification, after round 0's revision finished
+    # (simulated: the revision guard would otherwise decline to start that revision)
+    seen = {"revised": False}
+    real_qw, real_rw = mock.question_writer, mock.revision_worker
+
+    def rw(v):
+        seen["revised"] = True
+        return real_rw(v)
+
+    def qw(v):
+        if seen["revised"]:
+            raise BudgetExceeded("request-attempt budget of 120 exhausted during question_writer")
+        return real_qw(v)
+
+    res, _ = solve(handlers={"question_writer": qw, "revision_worker": rw})
     st = res["stages"]
     assert st["revision"]["status"] == "completed" and st["revision"]["attempts"] == 1
     assert st["consistency"]["status"] == "completed"
     assert st["verification"]["status"] == "failed" and "budget" in st["verification"]["error"]
-    assert st["write"] == {"status": "not_executed"}
+    assert st["write"]["status"] == "completed" and res["outcome"]["team"] == "partial"
 
 
 def test_partial_trace_of_a_job_that_never_started():

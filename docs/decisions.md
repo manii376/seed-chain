@@ -75,9 +75,9 @@ was silent:
   explicit assumption is never sent to revision; numeric mismatch outranks the comparer.
 - **Revision rounds are global and capped at 2** (config values above 2 are clamped). Consistency is
   re-checked each round, but only conflicts touching claims still in play count.
-- **Fallback policy**: provider/budget failure *before* verification finishes → return the baseline,
-  labelled `fallback: {"used": "baseline"}`. After verification the answer is written from approved
-  claims only, even if that is short — we never ship known-rejected content. Writer failure → a
+- **Stop policy (Phase A, replaces the baseline fallback)**: a budget, provider or deadline stop
+  never returns the unverified draft. The answer is written from approved claims only (partial),
+  or there is no answer (unavailable); see docs/PHASE_A_PRODUCT_CORRECTIONS.md. Writer failure → a
   deterministic one-claim-per-sentence writer.
 - **Leak check is two-layered**: a deterministic check (every number in a sentence must occur in its
   cited claims) plus the LLM leak checker; only sentences explicitly marked supported survive.

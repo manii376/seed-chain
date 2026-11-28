@@ -42,8 +42,13 @@ sentences + cited claim texts ──> leak_checker ──> unsupported sentences
 ──> result: final answer, claim trail, rejected baseline claims, open gaps, usage
 ```
 
-Fallback: if a provider error or the call budget stops the team before it can finish, the result
-returns the baseline answer with `fallback: {"used": "baseline", "reason": ...}` (always disclosed).
+Early stop (Phase A): if the request budget, a provider failure or the work deadline stops the
+team before it finishes, nothing undecided is written. The closed-book writer, the number check
+and the leak checker run on the claims already approved (attempts for them are held back from
+the start, `final_reserve`), and the result says `outcome.team: "partial"` with a `stopped`
+record. If nothing was approved, or finalization itself cannot run, the outcome is
+`unavailable` with no answer (over MCP: a failed job whose `partial_result` holds the trace). The
+generalist draft is never returned as the answer (`fallback` is always `null`).
 If verification completes but nothing survives, the answer is empty and says so: the baseline is
 not shipped then, because the team has just rejected its content (`baseline_answer` stays in the
 result, unverified).

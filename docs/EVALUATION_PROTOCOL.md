@@ -219,8 +219,9 @@ Benchmark items must supply `expected_answers` where an exact check is possible.
   model HTTP request attempts** per job. Every transport retry, every JSON re-ask and every
   failed request is one attempt. The counter is checked and incremented immediately before each
   request, so no request is sent once the cap is reached; the call then fails with
-  `BudgetExceeded` ("request-attempt budget of 120 exhausted"), which ends in the disclosed
-  baseline fallback.
+  `BudgetExceeded` ("request-attempt budget of 120 exhausted"). Since Phase A the team then
+  stops and writes from approved claims only (or has no answer); it never falls back to the
+  baseline. Attempts for the writer and leak checker are held back from the start.
 - **Two counters:** `logical_calls` (one per prompt sent, re-asks included; `model_calls` is the
   same number under its old name) and `provider_request_attempts`, in traces, call logs
   (`request_attempts` per call), rows, summaries and fallback records.
@@ -328,7 +329,10 @@ Benchmark items must supply `expected_answers` where an exact check is possible.
   - `failed`;
   - `incomplete`.
 
-  An MCP `solve` fallback still returns the baseline answer to users, labelled as such.
+  Since Phase A the pipeline produces no `fallback`: a stop yields `outcome.team: "partial"`
+  (an answer from approved claims only, recorded as a degraded completion and judged) or
+  `"unavailable"` (no answer: `incomplete`, counted as failed). The `stopped` record gives the
+  kind, stage and reason. `fallback` remains only for results written before Phase A.
 - **In evaluations [impl]:** a fallback or failed team answer is never judged, never scored for
   unsupported claims and never counted as a win, loss or tie. Its pairs are `not_run`, and it
   stays in the all-item accounting.
@@ -339,7 +343,9 @@ Benchmark items must supply `expected_answers` where an exact check is possible.
   - The defaults are 6 tasks and 24 claims, which gives 92 calls.
   - Revisions (4 calls per revised claim per round), gap answers, JSON re-asks and transport
     retries are not covered; each retry or re-ask now also uses a request attempt. A job that
-    needs them beyond the budget falls back, and that is reported.
+    needs them beyond the budget stops early (partial or unavailable), and that is reported.
+  A revision whose fresh verification the remaining budget cannot pay for is not started; the
+  claim is rejected and the revision stage is `partial`.
 
 ## 10. Preregistration manifest
 

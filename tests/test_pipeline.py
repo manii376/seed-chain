@@ -228,11 +228,14 @@ def test_planner_garbage_uses_single_task_plan(solve):
     assert any("planner fallback" in w for w in r["warnings"])
 
 
-def test_budget_exhaustion_falls_back_to_baseline(solve):
+def test_budget_exhaustion_never_returns_the_baseline(solve):
+    """Phase A: the unverified draft is never the team's answer (it was, as a 'fallback')."""
     r, _ = solve(max_calls=5)
-    assert r["fallback"]["used"] == "baseline"
-    assert r["final_text"] == r["baseline_answer"] == mock.generalist_answer({})
-    assert r["final_answer"] is None
+    assert r["fallback"] is None and r["final_answer"] is None
+    assert r["outcome"]["team"] == "unavailable" and r["status"] == "incomplete"
+    assert r["stopped"]["kind"] == "budget" and r["stopped"]["stage"] == "extract"
+    assert r["baseline_answer"] == mock.generalist_answer({})  # kept in the trace only
+    assert r["baseline_answer"] not in r["final_text"] and "No verified answer" in r["final_text"]
 
 
 @pytest.mark.parametrize("prompt", ["", "   ", "x" * 51])
@@ -283,12 +286,20 @@ def test_leak_checker_failure_does_not_pass_unsupported_sentence(solve):
     assert "Success is guaranteed." not in r["final_text"]
 
 
-def test_budget_exhaustion_at_leak_check_falls_back(solve):
+def test_budget_short_of_a_full_run_still_writes_and_leak_checks(solve):
+    """Phase A: the writer and leak checker keep their reserve, so a budget one attempt short of
+    a full run ends in a partial answer from approved claims (it used to fall back)."""
     full, p = solve()
     n = len(p.requests) - 1  # every call except the final leak_checker call
     assert p.requests[-1].name == "leak_checker"
     r, _ = solve(max_calls=n)
-    assert r["fallback"] and r["fallback"]["used"] == "baseline"
+    # the last round verifies only what it can still decide; the rest stays undecided
+    assert r["fallback"] is None and r["outcome"]["team"] == "partial"
+    assert r["stopped"]["kind"] == "budget"
+    assert r["stages"]["leak_check"]["status"] == "completed"
+    approved = {c["id"] for c in r["claim_trail"] if c["status"] in ("accepted", "assumption")}
+    for s in r["final_answer"]["answer"] + r["final_answer"]["assumptions_section"]:
+        assert set(s["claims"]) <= approved
 
 
 def test_empty_final_answer_does_not_ship_rejected_baseline(solve):

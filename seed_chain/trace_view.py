@@ -9,7 +9,8 @@ from typing import Any
 BODY_KEYS = ("result", "partial_result")
 # Never omitted: what a judge needs first (status, the answer, its sources and errors).
 CORE = {
-    "mode", "status", "fallback", "final_answer", "final_text", "answer", "error",
+    "mode", "status", "fallback", "outcome", "stopped", "final_answer", "final_text", "answer",
+    "error",
     "source_retrieval", "job_id",
 }  # fmt: skip
 

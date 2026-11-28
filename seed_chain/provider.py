@@ -459,6 +459,9 @@ class Runner:
         self.provider = provider
         self.cfg = cfg
         self.max_calls = max_calls  # request attempts, not logical calls
+        # attempts held back from ordinary work (the team's finalization reserve): while set,
+        # no call may take the attempt count above max_calls - reserve, retries included
+        self.reserve = 0
         self.max_retries = max_retries
         self.usage = Usage()
         self.on_call = on_call
@@ -470,6 +473,18 @@ class Runner:
 
     def attempts_left(self) -> int:
         return max(0, self.max_calls - self.usage.provider_request_attempts)
+
+    def work_left(self) -> int:
+        """Attempts ordinary work may still use: what is left minus the held-back reserve."""
+        return max(0, self.attempts_left() - self.reserve)
+
+    def _cap_reached(self) -> bool:
+        return self.usage.provider_request_attempts >= self.max_calls - self.reserve
+
+    def _cap_message(self, name: str | None = None) -> str:
+        during = f" during {name}" if name else ""
+        held = f" ({self.reserve} held back for final writing)" if self.reserve else ""
+        return f"request-attempt budget of {self.max_calls} exhausted{during}{held}"
 
     def _check_guard(self, rec: dict[str, Any]) -> str | None:
         why = self.guard.check(self.cfg, rec) if self.guard is not None else None
@@ -499,8 +514,8 @@ class Runner:
     ) -> tuple[str, dict[str, Any]]:
         if self.halted:
             raise IdentityUnverified(f"job stopped: {self.halted}")
-        if self.usage.provider_request_attempts >= self.max_calls:
-            raise BudgetExceeded(f"request-attempt budget of {self.max_calls} exhausted")
+        if self._cap_reached():
+            raise BudgetExceeded(self._cap_message())
         sent = 0
         lcid = f"{self.runner_id}:{self.usage.calls + 1}"
         aids: list[str] = []  # this logical call's attempt ids, in order
@@ -508,10 +523,8 @@ class Runner:
 
         def before_send() -> None:  # check, reserve, count, persist: no await between them
             nonlocal sent
-            if self.usage.provider_request_attempts >= self.max_calls:
-                raise BudgetExceeded(
-                    f"request-attempt budget of {self.max_calls} exhausted during {name}"
-                )
+            if self._cap_reached():
+                raise BudgetExceeded(self._cap_message(name))
             aid = None
             if self.ledger is not None:  # durable before the counter moves and before dispatch
                 aid = self.ledger.reserve(agent=name, logical_call_id=lcid, retry_index=sent,
