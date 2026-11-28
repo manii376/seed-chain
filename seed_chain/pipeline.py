@@ -30,7 +30,13 @@ from seed_chain.contracts import (
 )
 from seed_chain.models import ClaimList, ClaimRecord, RevisionOutput, SpecialistOutput, TeamState
 from seed_chain.prompts import wrap_data
-from seed_chain.provider import BudgetExceeded, IdentityUnverified, ProviderError, Runner
+from seed_chain.provider import (
+    BudgetExceeded,
+    IdentityUnverified,
+    ProviderError,
+    Runner,
+    same_model,
+)
 from seed_chain.search import NullSearch, SearchTool, format_results
 
 log = logging.getLogger(__name__)
@@ -1193,8 +1199,10 @@ class Pipeline:
                 "basis": "unknown",
                 "reason": "blind_guard",
             }
-        v = await self.r.json("blind_verifier", variables, BlindVerification)
+        call: dict[str, Any] = {}
+        v = await self.r.json("blind_verifier", variables, BlindVerification, record=call)
         v.claim_id = c.id
+        verifier = self._verifier_identity(rec, call, variables)
         cmp = await self.r.json(
             "comparer",
             {"claim_json": claim_view(c), "verifier_json": v.model_dump()},
@@ -1240,6 +1248,7 @@ class Pipeline:
             numeric=numeric[0],
             numeric_detail=numeric[1],
             sources_shown=shown,
+            verifier=verifier,
         )
         # counter-evidence for a possible revision (never shown to any blind verifier)
         return {**result, "verdict": cmp.verdict, "basis": basis, "reason": cmp.reason,
@@ -1582,6 +1591,8 @@ class Pipeline:
         if self._state is not None:
             self._link_sources(new, rec.origin, self._state)
         rec.revisions += 1
+        if feedback.get("independent_answer"):  # this revision saw a blind verifier's answer
+            rec.reviser_saw_verifier_answer = True
         rec.claim = new
         rec.versions.append(new.model_copy(deep=True))
         rec.status = "pending"
@@ -1772,9 +1783,29 @@ class Pipeline:
             **self._trail(st, error),
         }
 
+    def _verifier_identity(
+        self, rec: ClaimRecord, call: dict[str, Any], variables: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Who checked this claim, on which model, and what that check could and could not see.
+        Separate calls are not evidence of independent reasoning: `same_model_as_author` says
+        whether the verifier ran the authors' model, and `prior_answer_reached_reviser` whether
+        an earlier verifier answer was shown to the revision that produced this text (L8)."""
+        # requested and reported model, usage and timing are on the call record in
+        # usage.call_log with this logical_call_id
+        verifier_cfg = self.r.overrides.get("blind_verifier", (None, self.r.cfg))[1]
+        return {
+            "call": call.get("logical_call_id"),
+            # by the model the reply named, each side under its own endpoint's naming rules;
+            # None when the reply named none or the two names cannot be compared reliably
+            "same_model_as_author": same_model(self.r.cfg, verifier_cfg,
+                                               call.get("response_model")),
+            "prior_answer_reached_reviser": rec.reviser_saw_verifier_answer,
+        }  # fmt: skip
+
     def usage_report(self) -> dict[str, Any]:
         u = self.r.usage.report()
         u["model"] = self.r.cfg.model
+        u["provider"] = self.r.cfg.provider
         u["estimated_cost_usd"] = self.r.cost_usd()
         u.update(self.r.reported_cost())  # provider-reported; complete or explicitly not
         # attempts cancelled in flight (the work deadline) have no call record: their usage and

@@ -55,10 +55,12 @@ def collect(svc, job_id, name):
 
 
 def test_small_job_is_returned_unchanged():
-    svc, env = finished()
+    # Phase B: per-call start times and verifier identity put the standard mock job just over
+    # the 40 KB default, so the "fits the limit" property is checked with an explicit limit
+    svc, env = finished(max_trace_bytes=60_000)
     job = svc.store.get(env["job_id"])
-    assert size(job) < 40_000
-    assert bounded(job, 40_000) is job and bounded(job, 0) is job
+    assert size(job) < 60_000
+    assert bounded(job, 60_000) is job and bounded(job, 0) is job
     assert svc.trace(env["job_id"]) == job and "truncated" not in env
 
 

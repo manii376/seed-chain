@@ -62,6 +62,8 @@ class ClaimRecord(BaseModel):
     # conservative deduplication: identical claims from other agents that share this record's
     # verification, each with its own origin, task and evidence as submitted
     merged_from: list[dict[str, Any]] = Field(default_factory=list)
+    # set once a revision of this claim was shown an earlier blind verifier's answer (L8)
+    reviser_saw_verifier_answer: bool = False
 
     def log(self, stage: str, **data: Any) -> None:
         self.events.append({"stage": stage, **data})

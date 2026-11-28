@@ -75,9 +75,23 @@ class JobService:
         provider: Provider | None = None,
         search: SearchTool | None = None,
         store: Store | None = None,
+        verifier: Provider | None = None,
     ) -> None:
         self.s = settings
-        self.provider = provider or make_provider(settings.model, settings.max_retries)
+        self._owned: list[Any] = []  # providers built here, closed by aclose()
+        if provider is None:
+            provider = make_provider(settings.model, settings.max_retries)
+            self._owned.append(provider)
+            # the blind verifier's own model, if configured (it shares the job's request
+            # budget). Never built beside an injected provider: a caller injecting a mock team
+            # must also inject the verifier, so no real endpoint is called unasked.
+            if verifier is None and settings.verifier_model is not None:
+                verifier = make_provider(settings.verifier_model, settings.max_retries)
+                self._owned.append(verifier)
+        if verifier is not None and settings.verifier_model is None:
+            raise ValueError("an injected verifier needs settings.verifier_model (its config)")
+        self.provider = provider
+        self.verifier: Provider | None = verifier
         self.search = search or make_search(
             settings.search, settings.search_url, settings.search_api_key
         )
@@ -90,6 +104,13 @@ class JobService:
             max(1, settings.concurrency)
         )  # bounds concurrent jobs too
 
+    async def aclose(self) -> None:
+        """Close the HTTP clients of the providers this service built (injected ones belong to
+        the caller). The server process keeps one per model for its lifetime."""
+        for p in self._owned:
+            if close := getattr(p, "aclose", None):
+                await close()
+
     def _pipeline(self, job_id: str) -> Pipeline:
         runner = Runner(
             self.provider,
@@ -97,6 +118,9 @@ class JobService:
             max_calls=self.s.max_calls_per_job,
             max_retries=self.s.max_retries,
             concurrency=self.s.concurrency,
+            overrides={"blind_verifier": (self.verifier, self.s.verifier_model)}
+            if self.verifier is not None and self.s.verifier_model is not None
+            else None,
         )
         return Pipeline(
             runner,

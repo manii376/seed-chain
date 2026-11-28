@@ -79,6 +79,8 @@ class ModelConfig(BaseModel):
 
 class Settings(BaseModel):
     model: ModelConfig = Field(default_factory=ModelConfig)
+    # optional: the blind verifier on its own model (SEED_VERIFIER_MODEL, ...); None = the team's
+    verifier_model: ModelConfig | None = None
     max_prompt_chars: int = 20_000
     max_tasks: int = 6
     max_claims: int = 24  # with max_tasks 6: first pass 92 calls <= 120 (see first_pass_calls)
@@ -244,4 +246,12 @@ def load_settings() -> Settings:
     if env.get("SEED_SOLVE_WAIT_S"):
         s.solve_wait_s = float(env["SEED_SOLVE_WAIT_S"])
     s.max_revisions = min(s.max_revisions, 2)
+    if env.get("SEED_VERIFIER_MODEL"):  # other SEED_VERIFIER_* settings fall back to the team's
+        # but never its OpenRouter pins, reasoning setting or prices, which are specific to
+        # its model and endpoint (unset verifier prices make the job's estimate unknown)
+        base = s.model.model_copy(update={"provider_order": [], "quantizations": [],
+                                          "reasoning": ModelConfig().reasoning,
+                                          "price_in_per_mtok": None,
+                                          "price_out_per_mtok": None})  # fmt: skip
+        s.verifier_model = model_from_env("SEED_VERIFIER_", fallback=base)
     return s
