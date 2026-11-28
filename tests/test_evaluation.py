@@ -27,7 +27,15 @@ def test_output_structure_and_no_secrets(tmp_path, monkeypatch, capsys):
     assert SECRET not in text
     assert "api_key" not in text
     rep = json.loads(text)
-    assert set(rep) == {"metadata", "rows", "summary", "disclosure"}
+    assert set(rep) == {
+        "metadata",
+        "rows",
+        "summary",
+        "disclosure",
+        "accounting",
+        "pairwise",
+        "identity",
+    }
     md = rep["metadata"]
     assert md["mock"] is True and "not evidence" in md["note"]
     assert set(md["arms"]) == {"baseline", "team", "equal_budget", "team-no_revision"}
@@ -52,18 +60,18 @@ def test_output_structure_and_no_secrets(tmp_path, monkeypatch, capsys):
 def test_position_randomisation_maps_winner_to_arm(tmp_path, monkeypatch):
     # Judge prefers whichever answer contains a team-only sentence, whatever its position.
     def judge(v):
-        a, b = "36" in v["answer_a"], "36" in v["answer_b"]
-        return {"winner": "A" if a and not b else "B" if b and not a else "tie", "reason": "x"}
+        a, b = "36" in v["answer_1"], "36" in v["answer_2"]
+        return {"winner": "1" if a and not b else "2" if b and not a else "tie", "reason": "x"}
 
     monkeypatch.setattr(
         harness, "make_provider", lambda cfg, r=2: MockProvider({"pairwise_judge": judge})
     )
     rep = json.loads(_run(tmp_path, monkeypatch, "--ablations", "no_revision", "--seed", "1"))
     every = [c for row in rep["rows"] for c in row["comparisons"]]
-    assert {c["first_positions"]["A"] == c["pair"][0] for c in every} == {True, False}  # random
+    assert {c["first_positions"]["1"] == c["pair"][0] for c in every} == {True, False}  # random
     comps = [c for c in every if "team" in c["pair"]]
     for c in comps:
-        assert {j["positions"]["A"] for j in c["judgments"]} == set(c["pair"])  # both orders
+        assert {j["positions"]["1"] for j in c["judgments"]} == set(c["pair"])  # both orders
         for j in c["judgments"]:
             assert j["winner_arm"] == "team" and j["positions"][j["winner_position"]] == "team"
         assert c["outcome"] in ("stable_x", "stable_y") and c["winner_arm"] == "team"
@@ -72,11 +80,11 @@ def test_position_randomisation_maps_winner_to_arm(tmp_path, monkeypatch):
 
 
 def test_map_winner_and_order_pair():
-    assert harness.map_winner("A", {"A": "team", "B": "baseline"}) == "team"
-    assert harness.map_winner("B", {"A": "team", "B": "baseline"}) == "baseline"
-    assert harness.map_winner("tie", {"A": "team", "B": "baseline"}) == "tie"
+    assert harness.map_winner("1", {"1": "team", "2": "baseline"}) == "team"
+    assert harness.map_winner("2", {"1": "team", "2": "baseline"}) == "baseline"
+    assert harness.map_winner("tie", {"1": "team", "2": "baseline"}) == "tie"
     rng = random.Random(0)
-    orders = [harness.order_pair(rng, "baseline", "team")["A"] for _ in range(200)]
+    orders = [harness.order_pair(rng, "baseline", "team")["1"] for _ in range(200)]
     assert 60 < orders.count("team") < 140
     r1, r2 = random.Random(7), random.Random(7)
     assert [harness.order_pair(r1, "b", "t") for _ in range(10)] == [

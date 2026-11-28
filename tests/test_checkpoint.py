@@ -85,7 +85,15 @@ def test_saves_at_start_after_each_arm_and_each_case(env, monkeypatch):
 def test_final_result_is_compatible(env, capsys):
     assert _main(env) == 0
     rep = _load(_only(env))
-    assert set(rep) == {"metadata", "rows", "summary", "disclosure"}
+    assert set(rep) == {
+        "metadata",
+        "rows",
+        "summary",
+        "disclosure",
+        "accounting",
+        "pairwise",
+        "identity",
+    }
     md = rep["metadata"]
     assert md["status"] == "completed" and md["finished_at"] and md["evaluation_id"]
     assert md["progress"]["current_item"] is None and md["progress"]["completed_items"] == 2

@@ -296,7 +296,7 @@ def test_the_judge_sees_one_layout_and_no_arm_identity(env, monkeypatch):
     made = per_arm_providers(monkeypatch)
     _, rep = run_eval(env / "r")
     texts = [r.variables[k] for r in made["judge"].requests if r.name == "pairwise_judge"
-             for k in ("answer_a", "answer_b")]  # fmt: skip
+             for k in ("answer_1", "answer_2")]  # fmt: skip
     assert len(texts) == 2 * 2 * 3  # three pairs, two orders, two answers each
     for t in texts:
         assert t.startswith("Answer:\n") and "\n\nAssumptions and caveats:\n- " in t
@@ -329,18 +329,18 @@ def test_two_orders_make_one_outcome(judgments, outcome):
 
 def test_reversed_orders_map_back_and_position_bias_is_reported(env, monkeypatch):
     per_arm_providers(
-        monkeypatch, judge={"pairwise_judge": lambda v: {"winner": "A", "reason": "r"}}
+        monkeypatch, judge={"pairwise_judge": lambda v: {"winner": "1", "reason": "r"}}
     )
     _, rep = run_eval(env / "r", limit="2")
     for row in rep["rows"]:
         for c in row["comparisons"]:
             first, second = c["judgments"]
             assert first["positions"] == {
-                "A": second["positions"]["B"],
-                "B": second["positions"]["A"],
+                "1": second["positions"]["2"],
+                "2": second["positions"]["1"],
             }
-            assert first["winner_arm"] == first["positions"]["A"] != second["winner_arm"]
-            assert first["response"] == {"winner": "A", "reason": "r"}  # raw verdicts kept
+            assert first["winner_arm"] == first["positions"]["1"] != second["winner_arm"]
+            assert first["response"] == {"winner": "1", "reason": "r"}  # raw verdicts kept
             assert c["outcome"] == "position_sensitive" and c["winner_arm"] is None
     s = rep["summary"]["team"]["pairwise"]["baseline"]
     assert s["comparisons"] == 2  # one per item: the two orders are not two observations
@@ -353,7 +353,7 @@ def test_one_failed_order_leaves_the_pair_unjudged():
 
     def judge_fn(v):
         calls["n"] += 1
-        return {"winner": "A", "reason": "r"} if calls["n"] == 1 else "not json"
+        return {"winner": "1", "reason": "r"} if calls["n"] == 1 else "not json"
 
     judge = harness.Arm("judge", make_settings().model, make_settings(), set())
     judge.provider = MockProvider({"pairwise_judge": judge_fn})
