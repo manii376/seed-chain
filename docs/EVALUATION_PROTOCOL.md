@@ -247,11 +247,14 @@ Benchmark items must supply `expected_answers` where an exact check is possible.
   identical legacy records cannot be told apart, so one is kept and
   `ambiguous_legacy_duplicates` makes `exact` false. An attempt id that appears in two merged
   segments is counted once (`duplicate_attempt_ids`).
-- **Durable attempt ledger [impl] (`attempt-ledger-v1`):** every outbound model HTTP attempt of
-  an evaluation gets a unique `attempt_id` and is written to `<result>.attempts.jsonl` (append
-  only, one writer) before it is sent: `reserved` (the cap slot is taken), then
+- **Durable attempt ledger [impl] (`attempt-ledger-v2`):** every outbound model HTTP attempt of
+  an evaluation gets a unique `attempt_id` and is written to `<result>.attempts.jsonl` (created
+  exclusively, never appended to if it already exists; its first line is a header naming the
+  run; one writer) before it is sent: `reserved` (the cap slot is taken), then
   `dispatch_started`, fsynced before the transport is called, then `response_received` (any
-  HTTP status: the provider received it) or `transport_failed` (no response). A `settled`
+  HTTP status: the provider received it; it also stores what the reply reported, read before
+  parsing: returned model and provider, prompt/completion tokens, provider cost, finish reason;
+  absent fields stay absent) or `transport_failed` (no response). A `settled`
   event links the attempt to the call record holding its usage. Each record holds the run id,
   item, arm, agent, logical call id, retry index, model and timestamps.
   - When a run stops, an attempt still at `dispatch_started` is `interrupted_unknown`
@@ -261,11 +264,28 @@ Benchmark items must supply `expected_answers` where an exact check is possible.
   - Resume imports the earlier ledger keyed by attempt id, so an attempt is never duplicated
     and an interrupted in-flight attempt is never lost. A retry always gets a new attempt id;
     nothing is replayed under an old one.
-  - `disclosure.request_attempts.generation` / `.judge` count every possibly-sent attempt once
-    (from the ledger; never fewer than the call records plus the unsettled attempts).
-    `request_attempts.ledger` gives confirmed responses, confirmed transport failures,
-    uncertain in-flight attempts, reserved-not-dispatched and unsettled attempts. An unsettled
-    attempt has unknown usage: token and cost totals are marked incomplete, never zero.
+  - **Accounting by unique attempt id (`attempt-id-union-v1`):** `disclosure.request_attempts
+    .generation` / `.judge` are the size of the union of attempt ids from the ledger (reached
+    `dispatch_started` or later) and from every call record (finished rows, unfinished work,
+    discarded segments). Each id counts once, whichever records mention it; a reservation never
+    dispatched is not sent. Attempts known only as counts (older records without ids) are added
+    and make the totals non-authoritative. `request_attempts.ledger` shows confirmed
+    responses, confirmed transport failures, uncertain in-flight attempts, reserved-not-
+    dispatched, attempts with no call record, usage recovered from the ledger, and the
+    inconsistencies (call record without ledger entry, duplicate call-record ids, attempts
+    without ids). An attempt with no call record contributes the usage and cost its
+    `response_received` event stored; if it stored none, token and cost totals are incomplete,
+    never zero.
+  - **A ledger write failure stops the run:** it raises `LedgerWriteError`, which no arm, stage
+    or judge handler can catch as an ordinary failure. The ledger then refuses every further
+    write, so no request is sent; the run ends `failed` with `metadata.infrastructure_error`
+    (`kind: attempt_ledger`, stage `create`, `resume_import` or `run`), the CLI exits with code
+    4, token and cost totals are incomplete, and earlier durable records are kept. A pre-dispatch
+    write that fails means the request is never sent.
+  - **Resume validation:** the earlier ledger is read and checked before the new one is
+    created: a header (or, for older ledgers, its own records) naming another run is refused.
+    A torn or unreadable line is skipped, reported in `problems`, and makes the totals
+    non-authoritative.
   - **Limit:** this is exactly-once accounting of the application's own durable records. It
     cannot show whether the provider received, processed or billed an attempt that got no
     response; such attempts are reported as uncertain. OpenRouter documents no idempotency key
@@ -376,7 +396,15 @@ Benchmark items must supply `expected_answers` where an exact check is possible.
   so the gate always checks the real protocol, and an edit after preregistration refuses the
   run. The result records the protocol path, its preregistered and current sha256, and its
   status.
-- **Result-affecting files (gate `prereg-gate-v3`):** no modified, staged, deleted or
+- **Git object and config integrity (gate `prereg-gate-v4`):** every gate git command runs as
+  `git --no-replace-objects --no-optional-locks -c core.fsmonitor=false
+  -c core.untrackedCache=false ...` without inherited `GIT_*` variables. Command-line options
+  override repository and global config, so replace refs cannot substitute the objects being
+  hashed, a configured fsmonitor program is never run and cannot hide a change, the untracked
+  cache cannot hide a new file, and `git status` never rewrites the index. Any ref under
+  `refs/replace/` (loose or packed) or a `.git/info/grafts` file is refused outright, before any
+  hash or ancestry check, whatever it points at; nothing is removed.
+- **Result-affecting files:** no modified, staged, deleted or
   untracked file may exist under `seed_chain/`, `prompts/`, `pyproject.toml` or
   `requirements.lock`; each is checked individually (`git status --porcelain -z
   --untracked-files=all`). Also refused, because `git status` cannot see their changes:

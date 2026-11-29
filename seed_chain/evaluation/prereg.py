@@ -73,7 +73,16 @@ CANONICAL_PROTOCOL = "docs/EVALUATION_PROTOCOL.md"
 # so the run commit describes exactly the code, prompts and dependencies that ran. Paths outside
 # them (e.g. a user's .claude/settings.json or .codex/) are not inspected and never touched.
 RESULT_AFFECTING_PATHS = ("seed_chain", "prompts", "pyproject.toml", "requirements.lock")
-GATE_VERSION = "prereg-gate-v3"
+GATE_VERSION = "prereg-gate-v4"
+# Prepended to every gate git command. Command-line options win over every config file, so
+# neither the repository nor the global config can turn these back on for the gate:
+# --no-replace-objects: `refs/replace/*` cannot substitute the blobs/commits being hashed;
+# core.fsmonitor=false: a configured fsmonitor program is never run and cannot hide changes;
+# core.untrackedCache=false: the untracked cache cannot hide a new protected file;
+# --no-optional-locks: `git status` never rewrites .git/index (its stat-cache refresh), so the
+# gate stays read-only.
+GIT_SAFE = ("--no-replace-objects", "--no-optional-locks", "-c", "core.fsmonitor=false",
+            "-c", "core.untrackedCache=false")  # fmt: skip
 # Generated caches that cannot change what runs: the only ignored files allowed under
 # RESULT_AFFECTING_PATHS. Matched per path component / suffix, never as a broad glob.
 CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
@@ -96,7 +105,7 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         return subprocess.run(  # noqa: S603
-            ["git", *args],  # noqa: S607
+            ["git", *GIT_SAFE, *args],  # noqa: S607
             cwd=root,
             capture_output=True,
             env=env,
@@ -192,10 +201,26 @@ def ignored_paths(root: Path, paths: tuple[str, ...] = RESULT_AFFECTING_PATHS) -
             if p and not _is_cache(p)]  # fmt: skip
 
 
+def object_substitutions(root: Path) -> list[str]:
+    """Replace refs (any, loose or packed) and a grafts file can make git report other objects
+    than the committed ones. Their presence alone is refused, whatever they point at; they are
+    reported, never removed. (Hash checks also run with --no-replace-objects.)"""
+    r = _git(root, "for-each-ref", "--format=%(refname)", "refs/replace/")
+    if r.returncode != 0:
+        raise _fail("git for-each-ref failed")
+    out = [f"replace-ref {x}" for x in r.stdout.decode("utf-8", "replace").split() if x]
+    gitdir = _out(root, "rev-parse", "--git-common-dir")
+    if gitdir and (root / gitdir / "info" / "grafts").exists():
+        out.append("grafts file .git/info/grafts")
+    return out
+
+
 def unsafe_conditions(root: Path) -> list[str]:
-    """Every reason the working tree may differ from the run commit within the result-affecting
-    scope: changes, untracked files, index flags hiding changes, ignored files."""
-    return dirty_paths(root) + index_flag_paths(root) + ignored_paths(root)
+    """Every reason the working tree or the object store may not describe the run commit within
+    the result-affecting scope: changes, untracked files, index flags hiding changes, ignored
+    files, and object substitution (replace refs, grafts)."""
+    return (object_substitutions(root) + dirty_paths(root) + index_flag_paths(root)
+            + ignored_paths(root))  # fmt: skip
 
 
 def _blob_sha(root: Path, commit: str, rel: str) -> str | None:
@@ -243,6 +268,8 @@ def verify(
     check_schema(m)
     if not _ok(root, "rev-parse", "--git-dir"):
         raise _fail("not a Git repository")
+    if subs := object_substitutions(root):  # before any hash or ancestry check
+        raise _fail("object substitution present (refused, not removed): " + ", ".join(subs[:10]))
     head = _out(root, "rev-parse", "HEAD")
     mrel = _rel(root, manifest_path)
     _committed_clean(root, mrel)
@@ -260,9 +287,9 @@ def verify(
         raise _fail("the manifest commit is not an ancestor of the run commit")
     if dirty := unsafe_conditions(root):
         raise _fail(
-            "uncommitted or untracked result-affecting files, or files hidden by index flags or "
-            f"ignore rules (the run commit would not describe what runs): {', '.join(dirty[:10])}"
-            + (" ..." if len(dirty) > 10 else "")
+            "uncommitted or untracked result-affecting files, or files hidden by index flags, "
+            "ignore rules or object substitution (the run commit would not describe what runs): "
+            f"{', '.join(dirty[:10])}" + (" ..." if len(dirty) > 10 else "")
         )
     if m["files"]["evaluation_protocol"]["path"] != CANONICAL_PROTOCOL:
         raise _fail(f"files.evaluation_protocol must be exactly {CANONICAL_PROTOCOL!r}, not "

@@ -264,7 +264,10 @@ class MockProvider:
             if req.after_attempt:
                 req.after_attempt("transport_failed", {"error": type(e).__name__})
             raise
-        if req.after_attempt:
-            req.after_attempt("response_received", {"http_status": 200})
         text = out if isinstance(out, str) else json.dumps(out)
-        return Completion(text, len(req.system + req.user) // 4, len(text) // 4)
+        c = Completion(text, len(req.system + req.user) // 4, len(text) // 4)
+        if req.after_attempt:
+            req.after_attempt("response_received", {
+                "http_status": 200, "usage_prompt_tokens": c.prompt_tokens,
+                "usage_completion_tokens": c.completion_tokens})  # fmt: skip
+        return c

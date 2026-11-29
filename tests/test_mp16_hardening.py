@@ -121,7 +121,13 @@ def test_completed_attempt_has_full_lifecycle_and_is_settled(tmp_path):
     assert (a["item"], a["arm"], a["agent"], a["model"], a["run_uid"]) == ("item-1", "team",
                                                                          "generalist_answer", "m", "run-1")  # fmt: skip
     events = [json.loads(x)["event"] for x in led.path.read_text().splitlines()]
-    assert events == ["reserved", "dispatch_started", "response_received", "settled"]
+    assert events == [
+        "ledger_header",
+        "reserved",
+        "dispatch_started",
+        "response_received",
+        "settled",
+    ]
 
 
 def test_1_interrupted_before_reservation_leaves_no_attempt(tmp_path):
@@ -336,9 +342,11 @@ def test_10_resume_chain_counts_every_attempt_exactly_once(env, monkeypatch, mod
         "judge_from_call_records"]  # fmt: skip
     assert missing == uncertain + unrecorded and ra["ledger"]["authoritative"] is True
     unknown = uncertain + unrecorded > 0  # their usage is unknown, never free
-    gen_unsettled = led["generation"]["unsettled_attempts"]
-    assert r3["disclosure"]["generation_tokens"]["complete"] is (gen_unsettled == 0)
-    if unknown and gen_unsettled:
+    # usage is unknown only where no response was recorded; a recorded response carries its
+    # usage in the ledger (MP18 F-7), so an unrecorded call record no longer loses it
+    gen_uncertain = led["generation"]["uncertain_in_flight"]
+    assert r3["disclosure"]["generation_tokens"]["complete"] is (gen_uncertain == 0)
+    if unknown and led["generation"]["unsettled_attempts"]:  # the mock reports no cost
         assert r3["disclosure"]["reported_cost"]["arms"]["usd"] is None
 
 
@@ -511,7 +519,7 @@ def repo(tmp_path):
 
 def test_clean_tree_passes_read_only(repo):
     before = snapshot(repo)
-    assert verify(repo)["gate_version"] == "prereg-gate-v3"
+    assert verify(repo)["gate_version"] == "prereg-gate-v4"
     assert snapshot(repo) == before
 
 

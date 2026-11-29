@@ -229,11 +229,14 @@ class OpenAICompatibleProvider:
                     f"{req.name}: provider call failed ({type(e).__name__})", attempts=attempt + 1
                 ) from None
             else:
-                if req.after_attempt:  # a response arrived: the provider received the request
-                    req.after_attempt("response_received", {"http_status": r.status_code})
+                data, meta = _peek(r)  # never raises: what the reply reports, read once
+                if req.after_attempt:  # durable before parsing can lose it
+                    req.after_attempt("response_received", {"http_status": r.status_code, **meta})
                 if r.status_code == 200:
                     try:
-                        return self._parse(r.json(), attempt + 1, billed, routing)
+                        if data is None:
+                            raise ValueError("malformed response")
+                        return self._parse(data, attempt + 1, billed, routing)
                     except _Retry as e:
                         last = str(e)
                     except ProviderError as e:  # rejected for good: retrying cannot fix it
@@ -332,6 +335,39 @@ class OpenAICompatibleProvider:
             what = "null or missing content" if raw is None else "empty content"
             raise _Retry(f"no usable answer: {what}")
         return c
+
+
+def _peek(r: httpx.Response) -> tuple[Any, dict[str, Any]]:
+    """A 200 reply's JSON and the metadata it reports (usage, cost, model, provider, finish
+    reason), for the attempt ledger. Only fields actually present are returned; a missing or
+    malformed field is simply absent (unknown), never filled in."""
+    if r.status_code != 200:
+        return None, {}
+    try:
+        data = r.json()
+    except (ValueError, UnicodeError, RecursionError):
+        return None, {}
+    if not isinstance(data, dict):
+        return data, {}
+    meta: dict[str, Any] = {}
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    for src, dst in (("prompt_tokens", "usage_prompt_tokens"),
+                     ("completion_tokens", "usage_completion_tokens")):  # fmt: skip
+        if (v := _count(usage.get(src))) is not None:
+            meta[dst] = v
+    if (cost := _cost(usage.get("cost"))) is not None:
+        meta["reported_cost"] = cost
+    if isinstance(data.get("model"), str):
+        meta["returned_model"] = data["model"][:100]
+    if isinstance(data.get("provider"), str):
+        meta["returned_provider"] = data["provider"][:60]
+    try:
+        finish = data["choices"][0].get("finish_reason")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        finish = None
+    if isinstance(finish, str):
+        meta["finish_reason"] = finish[:32]
+    return data, meta
 
 
 def _norm(name: str) -> str:

@@ -467,6 +467,30 @@ def _interrupt(rep, item_id, arm_name, src, attempts, running_calls=(), cost=0.0
     return rep
 
 
+def _dispatched_ids(*reports_and_dirs):
+    """Attempt ids that reached dispatch_started, read straight from the raw ledger files (each
+    file's own events, not its imports): an independent count of what was actually sent."""
+    ids = set()
+    for rep, d in reports_and_dirs:
+        f = d / rep["metadata"]["attempt_ledger"]["file"]
+        for line in f.read_text(encoding="utf-8").splitlines():
+            ev = json.loads(line)
+            if ev.get("event") == "dispatch_started":
+                ids.add(ev["attempt_id"])
+    return ids
+
+
+def _judge_ids(*reports_and_dirs):
+    ids = set()
+    for rep, d in reports_and_dirs:
+        f = d / rep["metadata"]["attempt_ledger"]["file"]
+        for line in f.read_text(encoding="utf-8").splitlines():
+            ev = json.loads(line)
+            if ev.get("event") == "reserved" and ev.get("kind") == "judge":
+                ids.add(ev["attempt_id"])
+    return ids
+
+
 def _resume(env, src, out):
     assert harness.main(["--provider", "mock", "--limit", "2", "--out", str(env / out),
                          "--resume", str(src)]) == 0  # fmt: skip
@@ -502,7 +526,11 @@ def test_discarded_work_with_known_usage_is_counted(env):
     ra = new["disclosure"]["request_attempts"]
     finished = sum(a["provider_request_attempts"] for r in new["rows"] for a in r["arms"].values())
     assert ra["generation_discarded"] == 9 and ra["generation_from_call_records"] == finished + 9
-    assert ra["generation"] >= finished + 9  # the ledger also knows the deleted rows' attempts
+    # exact: every attempt actually sent (both ledgers, by id: the deleted row's attempts are
+    # still there) plus the 9 attempts this test fabricated without ids, each counted once
+    sent = {a for a in _dispatched_ids((rep, f.parent), (new, env / "b"))
+            if a not in _judge_ids((rep, f.parent), (new, env / "b"))}  # fmt: skip
+    assert ra["generation"] == len(sent) + 9
     assert ra["judge_discarded"] == 1
     assert new["disclosure"]["generation_tokens"]["complete"] is True
 
@@ -566,7 +594,9 @@ def test_reused_arms_are_counted_in_rows_not_as_discarded(env):
     )
     assert ra["generation_from_call_records"] == rows_total
     # the ledger also remembers the attempts of the rows this test deleted from the checkpoint
-    assert ra["generation"] >= rows_total
+    sent = {a for a in _dispatched_ids((rep, f.parent), (new, env / "b"))
+            if a not in _judge_ids((rep, f.parent), (new, env / "b"))}  # fmt: skip
+    assert ra["generation"] == len(sent)  # exact, by attempt id; nothing fabricated here
 
 
 def test_carryover_deduplicates_an_inherited_entry():
